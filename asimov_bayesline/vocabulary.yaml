@@ -13,6 +13,14 @@ terms:
           Where bayesline fetches strain data from when `data: data files`
           gives no file for a detector: `cluster` (LVK frames, the default)
           or `open` (GWOSC).
+      options:
+        type: mapping
+        open: true
+        description: >-
+          Any other bayesline command-line option, keyed by its long name
+          without the dashes (e.g. `psd-range: true`). `true` or an empty
+          value is a bare switch, `false` omits it. Options the plugin sets
+          from other ledger values are rejected.
 
   # `chains` and `iterations` are also read from `likelihood:`, where
   # BayesWave's ledgers have them, if `sampler:` does not set them.

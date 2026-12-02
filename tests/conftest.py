@@ -15,8 +15,12 @@ def mock_config(monkeypatch):
         ("condor", "user"): "test.user",
     }
 
-    def mock_get(section, key):
-        return values.get((section, key), "")
+    def mock_get(section, key, **kwargs):
+        if (section, key) in values:
+            return values[(section, key)]
+        if "fallback" in kwargs:
+            return kwargs["fallback"]
+        return ""
 
     module = MagicMock()
     module.get = mock_get
@@ -70,8 +74,13 @@ def pipeline(mock_production, mock_config):
     return BayesLine(mock_production)
 
 
-def write_outputs(directory, tag="", psd=True, frequency_data=True, rows=5):
-    """Write the files ``bayesline`` writes into a job directory."""
+def write_outputs(
+    directory, tag="", psd=True, frequency_data=True, rows=5, marker=True
+):
+    """
+    Write the files ``bayesline`` writes into a job directory, and (unless
+    ``marker`` is False) the ``.complete`` marker the job script adds.
+    """
     import numpy as np
 
     os.makedirs(directory, exist_ok=True)
@@ -91,3 +100,5 @@ def write_outputs(directory, tag="", psd=True, frequency_data=True, rows=5):
             os.path.join(directory, f"frequency_data{tag}.dat"),
             np.column_stack([freq, freq, freq]),
         )
+    if marker:
+        open(os.path.join(directory, ".complete"), "w").close()

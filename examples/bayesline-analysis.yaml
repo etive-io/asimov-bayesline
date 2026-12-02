@@ -3,7 +3,7 @@
 # Apply with:  asimov apply -f examples/bayesline-analysis.yaml -e <event>
 # Check with:  asimov vocabulary check --pipeline bayesline examples/*.yaml
 #
-# Only `bayesline:` and `sampler: chains/iterations` are specific to this
+# Only `bayesline:` (including `bayesline: options`) and `sampler: chains/iterations` are specific to this
 # pipeline; everything else uses its standard asimov name, and most of it
 # (event time, interferometers, segment, sample rate, frequencies, channels)
 # is normally inherited from the event rather than set here.
@@ -28,10 +28,10 @@ sampler:
   chains: 8
   iterations: 100000
   seed: 1234
-  sampler kwargs:
-    psd-range: true
 bayesline:
   source: cluster
+  options:
+    psd-range: true
 scheduler:
   request cpus: 2
   request memory: 8192MB

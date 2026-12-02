@@ -21,11 +21,11 @@ import re
 import shlex
 import shutil
 import stat
-from shutil import copyfile
 
 import numpy as np
 from asimov import config
 from asimov.pipeline import Pipeline, PipelineException
+from asimov.scheduler import Slurm
 from asimov.scheduler_utils import create_job_from_dict
 from asimov.storage import Store
 from asimov.utils import set_directory
@@ -38,6 +38,41 @@ _ABSOLUTE_GPS = 1e8
 _PSD_NAME = re.compile(r"^BWpsd(_[A-Za-z0-9]+_\d+)?\.dat$")
 _FREQUENCY_DATA_NAME = re.compile(r"^frequency_data(_[A-Za-z0-9]+_\d+)?\.dat$")
 
+#: The number of parallel-tempering chains ``bayesline`` runs by default.
+#: Each chain is a process, so this is also how many CPUs each detector needs.
+BAYESLINE_DEFAULT_CHAINS = 8
+
+#: Written into an interferometer's run directory by the job script once
+#: ``bayesline`` has exited successfully for it.
+_COMPLETE_MARKER = ".complete"
+
+#: ``bayesline`` flags the plugin sets itself, which ``bayesline: options``
+#: must not override.
+_MANAGED_FLAGS = frozenset(
+    {
+        "file",
+        "duration",
+        "ifo",
+        "source",
+        "channel",
+        "post-trigger",
+        "nyquist",
+        "fmin",
+        "tukey-roll",
+        "chains",
+        "rjmcmc-steps",
+        "seed",
+    }
+)
+
+#: Data files in these formats cannot be read by ``bayesline --file``, which
+#: wants two-column text.
+_BINARY_DATA_SUFFIXES = (".gwf", ".h5", ".hdf5", ".hdf")
+
+#: How far (in seconds) a ``--file`` data file's midpoint may be from the
+#: ledger's ``event time``.
+_MIDPOINT_TOLERANCE = 0.01
+
 
 class BayesLine(Pipeline):
     """
@@ -49,13 +84,15 @@ class BayesLine(Pipeline):
     """
 
     name = "BayesLine"
-    STATUS = {"wait", "stuck", "stopped", "running", "finished"}
 
     available_outputs = ["psd"]
     required_inputs = []
 
     #: How many times ``resurrect`` resubmits before giving up.
     MAX_RESURRECTIONS = 5
+
+    #: Chains (and so processes) per detector when ``chains`` is not set.
+    DEFAULT_CHAINS = BAYESLINE_DEFAULT_CHAINS
 
     #: Ledger keys which have no safe default.  ``segment length`` is also
     #: required, from either ``likelihood`` or ``data`` (see
@@ -86,7 +123,22 @@ class BayesLine(Pipeline):
 
     @property
     def _ifos(self):
-        return list(self.production.meta["interferometers"])
+        ifos = self.production.meta["interferometers"]
+        if isinstance(ifos, str):
+            return [ifos]
+        return list(ifos)
+
+    def _rate_label(self):
+        """
+        The sample rate as used in paths and names: ``2048``, not
+        ``2048.0``, when it is integral.
+        """
+        rate = self.production.meta["likelihood"]["sample rate"]
+        try:
+            number = float(rate)
+        except (TypeError, ValueError):
+            return str(rate)
+        return str(int(number)) if number.is_integer() else str(rate)
 
     @property
     def segment_length(self):
@@ -201,7 +253,113 @@ class BayesLine(Pipeline):
             )
         for ifo in self._ifos:
             self.minimum_frequency(ifo)
-        self.post_trigger
+        self._validate_segment()
+        self._check_options()
+        self._check_data_files()
+
+    def _validate_segment(self):
+        """Raise if the trigger does not lie inside the analysed segment."""
+        _ = self.post_trigger
+
+    def _options(self):
+        """
+        Extra ``bayesline`` command-line options, from ``bayesline: options``.
+
+        These live in this pipeline's own namespace, not in the shared
+        ``sampler: sampler kwargs``, which other pipelines' settings (bilby's
+        ``nlive``, say) can reach through the ledger's inheritance.
+        """
+        return self._meta("bayesline", "options") or {}
+
+    def _check_options(self):
+        """
+        Raise if ``bayesline: options`` would override a flag the plugin sets.
+
+        Keys are compared with underscores read as dashes and any leading
+        dashes removed.
+        """
+        for key in self._options():
+            flag = str(key).replace("_", "-").lstrip("-")
+            if flag in _MANAGED_FLAGS:
+                raise PipelineException(
+                    f"`bayesline: options: {key}` would override --{flag}, "
+                    "which this plugin sets from other ledger values.",
+                    production=self.production.name,
+                )
+
+    @staticmethod
+    def _read_time_span(path):
+        """
+        The first time stamp, the sample spacing and the last time stamp of
+        a two-column text data file, without reading all of it.
+        """
+
+        def time_of(line):
+            return float(line.split()[0])
+
+        with open(path, "rb") as handle:
+            times = []
+            for raw in handle:
+                line = raw.decode().strip()
+                if line and not line.startswith("#"):
+                    times.append(time_of(line))
+                    if len(times) == 2:
+                        break
+            if len(times) < 2:
+                raise ValueError("fewer than two samples")
+            size = handle.seek(0, os.SEEK_END)
+            handle.seek(max(0, size - 4096))
+            lines = [
+                raw.decode().strip()
+                for raw in handle.read().splitlines()
+                if raw.strip() and not raw.lstrip().startswith(b"#")
+            ]
+            last = time_of(lines[-1])
+        return times[0], times[1] - times[0], last
+
+    def _check_data_files(self):
+        """
+        Check each ``data: data files`` entry can be used by ``bayesline``.
+
+        ``bayesline --file`` wants two-column text and treats the file's
+        midpoint as the trigger, ignoring ``event time``.  So the format is
+        checked, and -- if the file is readable here -- that its midpoint is
+        the ledger's trigger time.
+        """
+        for ifo in self._ifos:
+            data_file = self._meta("data", "data files", ifo)
+            if not data_file:
+                continue
+            data_file = str(data_file)
+            if data_file.lower().endswith(_BINARY_DATA_SUFFIXES):
+                raise PipelineException(
+                    f"The data file for {ifo} ({data_file}) is not a two-column "
+                    "text file, which is all `bayesline --file` can read.",
+                    production=self.production.name,
+                )
+            if not os.path.isfile(data_file):
+                self.logger.warning(
+                    f"The data file for {ifo} ({data_file}) is not visible here, "
+                    "so its midpoint cannot be checked against `event time`."
+                )
+                continue
+            try:
+                first, dt, last = self._read_time_span(data_file)
+            except (OSError, ValueError, IndexError) as error:
+                raise PipelineException(
+                    f"The data file for {ifo} ({data_file}) is not a readable "
+                    f"two-column text file: {error}",
+                    production=self.production.name,
+                ) from error
+            midpoint = 0.5 * (first + last + dt)
+            trigger = float(self.production.meta["event time"])
+            if abs(midpoint - trigger) > _MIDPOINT_TOLERANCE:
+                raise PipelineException(
+                    f"bayesline takes the midpoint of the data file for {ifo} "
+                    f"({midpoint:.4f}) as the trigger, but `event time` is "
+                    f"{trigger}.",
+                    production=self.production.name,
+                )
 
     @property
     def config_template(self):
@@ -229,6 +387,7 @@ class BayesLine(Pipeline):
         -------
         str
         """
+        self._check_options()
         length = self.segment_length
         rate = float(self.production.meta["likelihood"]["sample rate"])
         data_file = self._meta("data", "data files", ifo)
@@ -263,7 +422,7 @@ class BayesLine(Pipeline):
             if value is not None:
                 args += [flag, str(value)]
 
-        for key, value in (self._meta("sampler", "sampler kwargs") or {}).items():
+        for key, value in self._options().items():
             flag = f"--{key}"
             if value is True or value in ("", None):
                 args.append(flag)
@@ -283,8 +442,17 @@ class BayesLine(Pipeline):
         default = os.path.join(
             config.get("pipelines", "environment"), "bin", "bayesline"
         )
-        requested = self.production.meta.get("executable", default)
-        executable = shutil.which(requested) or shutil.which("bayesline")
+        requested = self.production.meta.get("executable")
+        if requested:
+            executable = shutil.which(requested)
+            if executable is None:
+                raise PipelineException(
+                    f"Cannot find the bayesline executable {requested!r} "
+                    "named by `executable:`",
+                    production=self.production.name,
+                )
+            return executable
+        executable = shutil.which(default) or shutil.which("bayesline")
         if executable is None:
             raise PipelineException(
                 "Cannot find the bayesline executable",
@@ -322,13 +490,21 @@ class BayesLine(Pipeline):
     def _script_text(self, executable, commands):
         """A shell script which runs every interferometer, and fails if any does."""
         rundir = self.production.rundir
-        lines = ["#!/bin/bash", "# Written by asimov-bayesline.", "pids=()"]
+        lines = [
+            "#!/bin/bash",
+            "# Written by asimov-bayesline.",
+            # Pass a scheduler's cancellation on to the bayesline processes.
+            "trap 'trap - TERM INT; kill 0' TERM INT",
+            "pids=()",
+        ]
         for ifo, args in commands.items():
             out = shlex.quote(os.path.join(rundir, f"bayesline_{ifo}.out"))
             err = shlex.quote(os.path.join(rundir, f"bayesline_{ifo}.err"))
+            # The marker is only written if bayesline exits successfully.
             lines += [
-                f"(cd {shlex.quote(self._ifo_rundir(ifo))} && exec "
-                f"{shlex.join([executable] + args)}) > {out} 2> {err} &",
+                f"(cd {shlex.quote(self._ifo_rundir(ifo))} && "
+                f"{shlex.join([executable] + args)} && "
+                f"touch {_COMPLETE_MARKER}) > {out} 2> {err} &",
                 "pids+=($!)",
             ]
         lines += [
@@ -396,8 +572,15 @@ class BayesLine(Pipeline):
             return self._script
 
         os.makedirs(rundir, exist_ok=True)
+        # Output from an earlier build or submission must not make this job
+        # look complete (asimov checks for completion while it runs).
+        shutil.rmtree(self._final_psd_directory(), ignore_errors=True)
         for ifo in commands:
             os.makedirs(self._ifo_rundir(ifo), exist_ok=True)
+            try:
+                os.remove(os.path.join(self._ifo_rundir(ifo), _COMPLETE_MARKER))
+            except FileNotFoundError:
+                pass
         with open(self._script, "w") as handle:
             handle.write(self._script_text(executable, commands))
         os.chmod(self._script, os.stat(self._script).st_mode | stat.S_IXUSR)
@@ -408,8 +591,9 @@ class BayesLine(Pipeline):
         Submit the job to the scheduler.
 
         Uses asimov's scheduler abstraction, so it works on HTCondor and
-        Slurm alike.  One CPU is requested for each interferometer unless
-        ``scheduler: request cpus`` says otherwise.
+        Slurm alike.  One CPU is requested for each ``bayesline`` process
+        (``chains`` per interferometer) unless ``scheduler: request cpus``
+        says otherwise.
 
         Returns
         -------
@@ -420,6 +604,8 @@ class BayesLine(Pipeline):
         rundir = self.production.rundir
         scheduler_meta = self.production.meta.get("scheduler", {})
         n_ifos = len(self._ifos)
+        # Each parallel-tempering chain is a process.
+        chains = int(self._sampler_setting("chains") or BAYESLINE_DEFAULT_CHAINS)
         batch_name = f"BayesLine/{self.production.event.name}/{self.production.name}"
 
         submit_description = {
@@ -427,7 +613,7 @@ class BayesLine(Pipeline):
             "output": os.path.join(rundir, f"{self.production.name}.out"),
             "error": os.path.join(rundir, f"{self.production.name}.err"),
             "log": os.path.join(rundir, f"{self.production.name}.log"),
-            "request_cpus": str(scheduler_meta.get("request cpus", n_ifos)),
+            "request_cpus": str(scheduler_meta.get("request cpus", n_ifos * chains)),
             "request_memory": str(
                 scheduler_meta.get("request memory", f"{4096 * n_ifos}MB")
             ),
@@ -436,8 +622,11 @@ class BayesLine(Pipeline):
             "batch_name": batch_name,
         }
         accounting_group = scheduler_meta.get("accounting group")
-        if accounting_group:
-            submit_description["accounting_group_user"] = config.get("condor", "user")
+        # Accounting groups are an HTCondor concept.
+        if accounting_group and not isinstance(self.scheduler, Slurm):
+            user = config.get("condor", "user", fallback=None)
+            if user:
+                submit_description["accounting_group_user"] = user
             submit_description["accounting_group"] = accounting_group
 
         if dryrun:
@@ -482,7 +671,12 @@ class BayesLine(Pipeline):
                 handle.write(str(count + 1))
             self.submit_dag()
         else:
-            self.logger.error("BayesLine resurrection abandoned after 5 attempts.")
+            message = (
+                f"BayesLine resurrection abandoned after "
+                f"{self.MAX_RESURRECTIONS} attempts."
+            )
+            self.logger.error(message)
+            raise PipelineException(message, production=self.production.name)
 
     # ------------------------------------------------------------------
     # Outputs
@@ -516,15 +710,18 @@ class BayesLine(Pipeline):
         """
         The PSDs exactly as ``bayesline`` wrote them.
 
-        A PSD only counts once ``frequency_data.dat`` is there too: it is
-        written after the PSD, so this cannot return one still being written.
+        A PSD only counts once the job script has marked the detector
+        complete (``bayesline`` exited successfully), and
+        ``frequency_data.dat`` is there too.  Output left over from an earlier
+        submission therefore never counts.
         """
         psds = {}
         for ifo in self._ifos:
             directory = self._ifo_rundir(ifo)
             psd = self._find_output(directory, _PSD_NAME)
             done = self._find_output(directory, _FREQUENCY_DATA_NAME)
-            if psd and done and self._valid_psd(psd):
+            marked = os.path.exists(os.path.join(directory, _COMPLETE_MARKER))
+            if marked and psd and done and self._valid_psd(psd):
                 psds[ifo] = psd
         return psds
 
@@ -545,19 +742,6 @@ class BayesLine(Pipeline):
 
     def _final_psd_directory(self):
         return os.path.join(self.production.rundir, "asimov-psds")
-
-    def _repository_psd(self, ifo):
-        repository = getattr(self.production.event, "repository", None)
-        directory = getattr(repository, "directory", None) if repository else None
-        if not directory:
-            return None
-        return os.path.join(
-            directory,
-            self.production.category,
-            "psds",
-            f"{self.production.meta['likelihood']['sample rate']}",
-            f"{ifo}-psd.dat",
-        )
 
     def supress_psd(self, ifo, ranges, psd_file, output_file):
         """
@@ -585,7 +769,20 @@ class BayesLine(Pipeline):
         freq = data[:, 0]
         psd = data[:, 1].copy()
         for band in ranges or []:
-            fmin, fmax = float(band["lower"]), float(band["upper"])
+            try:
+                fmin, fmax = float(band["lower"]), float(band["upper"])
+            except (KeyError, TypeError, ValueError) as error:
+                raise PipelineException(
+                    f"A band to suppress for {ifo} needs numeric `lower` and "
+                    f"`upper` frequencies, not {band!r}.",
+                    production=self.production.name,
+                ) from error
+            if fmin >= fmax:
+                raise PipelineException(
+                    f"The band to suppress for {ifo} has lower ({fmin}) not "
+                    f"below upper ({fmax}).",
+                    production=self.production.name,
+                )
             psd[(freq >= fmin) & (freq <= fmax)] = 1.0
             self.logger.info(f"{ifo} PSD suppressed between {fmin} Hz and {fmax} Hz")
         os.makedirs(os.path.dirname(os.path.abspath(output_file)), exist_ok=True)
@@ -606,21 +803,32 @@ class BayesLine(Pipeline):
         -------
         dict
             The final PSD for each interferometer.
+
+        Raises
+        ------
+        PipelineException
+            If any interferometer has no PSD, or its PSD could not be
+            committed to the repository.
         """
         spec = self.suppression()
         final = {}
-        for ifo, original in self._original_psds().items():
+        problems = []
+        originals = self._original_psds()
+        for ifo in self._ifos:
+            if ifo not in originals:
+                problems.append(f"{ifo} has no PSD")
+        for ifo, original in originals.items():
             target = os.path.join(self._final_psd_directory(), f"{ifo}-psd.dat")
             if ifo in spec:
                 self.supress_psd(ifo, spec[ifo], original, target)
             else:
                 os.makedirs(self._final_psd_directory(), exist_ok=True)
-                copyfile(original, target)
+                shutil.copyfile(original, target)
             final[ifo] = target
             destination = os.path.join(
                 self.production.category,
                 "psds",
-                str(self.production.meta["likelihood"]["sample rate"]),
+                self._rate_label(),
                 f"{ifo}-psd.dat",
             )
             try:
@@ -636,42 +844,39 @@ class BayesLine(Pipeline):
                     f"The PSD for {ifo} could not be committed to the repository"
                 )
                 self.logger.exception(e)
+                problems.append(f"the PSD for {ifo} could not be committed ({e})")
+        if problems:
+            raise PipelineException(
+                f"The PSDs could not be finalised: {'; '.join(problems)}.",
+                production=self.production.name,
+            )
         return final
 
     def collect_assets(self):
         """
         The assets of this job, for downstream analyses which ``need`` it.
 
+        Only this production's own final PSDs are returned: the copy in the
+        event repository is shared by every production of the event, and
+        ``bayesline``'s raw output is not what later analyses should use.
+
         Returns
         -------
         dict
-            ``{"psds": {ifo: path}}``.  For each interferometer this is the
-            final PSD committed to the event repository, else the final copy
-            in the run directory, else -- only before :meth:`finalise_psds`
-            has run -- ``bayesline``'s own output.
+            ``{"psds": {ifo: path}}``, the final PSD in
+            ``<rundir>/asimov-psds/`` for each interferometer which has one.
         """
-        rundir = self.production.rundir
-        originals = self._original_psds() if rundir else {}
         psds = {}
-        for ifo in self._ifos:
-            candidates = [
-                self._repository_psd(ifo),
-                (
-                    os.path.join(self._final_psd_directory(), f"{ifo}-psd.dat")
-                    if rundir
-                    else None
-                ),
-                originals.get(ifo),
-            ]
-            for candidate in candidates:
-                if candidate and os.path.exists(candidate):
-                    psds[ifo] = os.path.abspath(candidate)
-                    break
+        if self.production.rundir:
+            for ifo in self._ifos:
+                path = os.path.join(self._final_psd_directory(), f"{ifo}-psd.dat")
+                if os.path.exists(path):
+                    psds[ifo] = os.path.abspath(path)
         return {"psds": psds}
 
     def store_assets(self):
         """Add the PSDs to the Asimov store, for use by other productions."""
-        sample_rate = self.production.meta["likelihood"]["sample rate"]
+        sample_rate = self._rate_label()
         for ifo, asset in self.collect_assets()["psds"].items():
             try:
                 store = Store(root=config.get("storage", "directory"))
@@ -702,6 +907,11 @@ class BayesLine(Pipeline):
         """
         Publish the PSDs, then mark the production finished.
 
+        If the PSDs cannot be finalised the production is marked ``stuck``
+        instead, and ``super().after_completion()`` is not called.  asimov
+        sets the status to ``finished`` before calling this, and saves the
+        ledger afterwards, so setting ``stuck`` is what persists.
+
         Anything which uses the PSDs is a separate production with a
         ``needs:`` dependency on this one; nothing is chained from here.
         """
@@ -710,6 +920,8 @@ class BayesLine(Pipeline):
         except Exception as e:
             self.logger.error("Failed to finalise (suppress and commit) the PSDs")
             self.logger.exception(e)
+            self.production.status = "stuck"
+            return
         try:
             self.store_assets()
         except Exception as e:

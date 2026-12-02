@@ -88,13 +88,11 @@ jobs:
           "
 
       # The same real GW150914 H1 strain as the HTCondor job. The event's
-      # HTCondor accounting group is dropped: it means nothing to Slurm, and
-      # the plugin would then also want a `[condor] user`.
+      # HTCondor accounting group is ignored by the plugin on Slurm.
       - name: Apply the test event
         run: |
           cd e2e_project
           sed -e "s|H1_STRAIN_FILE_PLACEHOLDER|$GITHUB_WORKSPACE/tests/data/H1-GW150914-4096Hz-12s.txt|" \
-              -e '/accounting group:/d' \
               "$GITHUB_WORKSPACE/tests/e2e/event.yaml" > /tmp/event_resolved.yaml
           asimov apply -f /tmp/event_resolved.yaml
 
