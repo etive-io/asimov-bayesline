@@ -30,6 +30,14 @@ from asimov.scheduler_utils import create_job_from_dict
 from asimov.storage import Store
 from asimov.utils import set_directory
 
+from .condor import (
+    DEFAULT_GWDATAFIND_SERVER,
+    SHARED_FILESYSTEM_GETENV,
+    container_submission,
+    environment_string,
+    relative_names,
+)
+
 #: GPS times (in seconds) below this are offsets from the trigger time.
 _ABSOLUTE_GPS = 1e8
 
@@ -254,8 +262,29 @@ class BayesLine(Pipeline):
         for ifo in self._ifos:
             self.minimum_frequency(ifo)
         self._validate_segment()
+        self._check_container()
         self._check_options()
         self._check_data_files()
+
+    @property
+    def _container(self):
+        """The image jobs run in (``scheduler: container``), if any."""
+        return self._meta("scheduler", "container")
+
+    def _check_container(self):
+        """Raise if ``scheduler: osg`` is set without ``scheduler: container``."""
+        if self._meta("scheduler", "osg") and not self._container:
+            raise PipelineException(
+                "`scheduler: osg` needs `scheduler: container`: jobs on the "
+                "Open Science Grid cannot use software installed on the submit "
+                "host.",
+                production=self.production.name,
+            )
+
+    def _needs_data_service(self):
+        """Whether any interferometer's data is fetched from LVK frames."""
+        fetched = [i for i in self._ifos if not self._meta("data", "data files", i)]
+        return bool(fetched) and self._meta("bayesline", "source") != "open"
 
     def _validate_segment(self):
         """Raise if the trigger does not lie inside the analysed segment."""
@@ -438,7 +467,16 @@ class BayesLine(Pipeline):
         """
         Resolve ``bayesline`` defensively: ``production.meta["executable"]``
         if set, else the pipelines environment, else the ``PATH``.
+
+        In a container the name is used as it is (or ``scheduler: analysis
+        executable``), since it need not exist on the submit host.
         """
+        if self._container:
+            return str(
+                self._meta("scheduler", "analysis executable")
+                or self.production.meta.get("executable")
+                or "bayesline"
+            )
         default = os.path.join(
             config.get("pipelines", "environment"), "bin", "bayesline"
         )
@@ -489,7 +527,9 @@ class BayesLine(Pipeline):
 
     def _script_text(self, executable, commands):
         """A shell script which runs every interferometer, and fails if any does."""
-        rundir = self.production.rundir
+        # A container job runs in a scratch directory holding only what was
+        # transferred, so everything it uses is relative to that.
+        rundir = "" if self._container else self.production.rundir
         lines = [
             "#!/bin/bash",
             "# Written by asimov-bayesline.",
@@ -497,12 +537,22 @@ class BayesLine(Pipeline):
             "trap 'trap - TERM INT; kill 0' TERM INT",
             "pids=()",
         ]
+        if self._container:
+            # Home may be missing or read-only on the execute node.
+            lines += [
+                'export BAYESLINE_CACHE_DIR="$PWD/cache/bayesline"',
+                'export NUMBA_CACHE_DIR="$PWD/cache/numba"',
+                'export MPLCONFIGDIR="$PWD/cache/matplotlib"',
+                'mkdir -p "$BAYESLINE_CACHE_DIR" "$NUMBA_CACHE_DIR" "$MPLCONFIGDIR"',
+                f"mkdir -p {shlex.join(commands)}",
+            ]
         for ifo, args in commands.items():
             out = shlex.quote(os.path.join(rundir, f"bayesline_{ifo}.out"))
             err = shlex.quote(os.path.join(rundir, f"bayesline_{ifo}.err"))
+            directory = os.path.join(rundir, ifo)
             # The marker is only written if bayesline exits successfully.
             lines += [
-                f"(cd {shlex.quote(self._ifo_rundir(ifo))} && "
+                f"(cd {shlex.quote(directory)} && "
                 f"{shlex.join([executable] + args)} && "
                 f"touch {_COMPLETE_MARKER}) > {out} 2> {err} &",
                 "pids+=($!)",
@@ -514,6 +564,39 @@ class BayesLine(Pipeline):
             "",
         ]
         return "\n".join(lines)
+
+    @property
+    def _inputs_directory(self):
+        return os.path.join(self.production.rundir, "inputs")
+
+    def _localise_data_files(self, commands, dryrun=False):
+        """
+        For a container job, gather the ``--file`` inputs into
+        ``<rundir>/inputs`` (which is transferred with the job) and point the
+        commands at the copies.
+        """
+        files = {
+            ifo: args[args.index("--file") + 1]
+            for ifo, args in commands.items()
+            if "--file" in args
+        }
+        missing = [path for path in files.values() if not os.path.isfile(path)]
+        if missing:
+            raise PipelineException(
+                f"Data files to send with the job are missing: {', '.join(missing)}",
+                production=self.production.name,
+            )
+        names = relative_names(files.values())
+        for ifo, path in files.items():
+            commands[ifo][commands[ifo].index("--file") + 1] = os.path.join(
+                "..", "inputs", names[path]
+            )
+        if not dryrun:
+            shutil.rmtree(self._inputs_directory, ignore_errors=True)
+            if names:
+                os.makedirs(self._inputs_directory)
+            for path, name in names.items():
+                shutil.copyfile(path, os.path.join(self._inputs_directory, name))
 
     def build_dag(self, dryrun=False):
         """
@@ -563,8 +646,14 @@ class BayesLine(Pipeline):
         else:
             config_file = f"{self.production.name}.ini"
 
+        self._check_container()
         commands = self._read_commands(config_file)
         executable = self._executable()
+
+        if self._container:
+            if not dryrun:
+                os.makedirs(rundir, exist_ok=True)
+            self._localise_data_files(commands, dryrun=dryrun)
 
         if dryrun:
             for args in commands.values():
@@ -618,12 +707,30 @@ class BayesLine(Pipeline):
                 scheduler_meta.get("request memory", f"{4096 * n_ifos}MB")
             ),
             "request_disk": str(scheduler_meta.get("request disk", "4096MB")),
-            "getenv": "true",
             "batch_name": batch_name,
         }
+        on_slurm = isinstance(self.scheduler, Slurm)
+        if self._container:
+            if on_slurm:
+                raise PipelineException(
+                    "`scheduler: container` is only supported with HTCondor.",
+                    production=self.production.name,
+                )
+            submit_description.update(self._container_description(scheduler_meta))
+        elif on_slurm:
+            submit_description["getenv"] = "true"
+        else:
+            submit_description["getenv"] = SHARED_FILESYSTEM_GETENV
+            variables = scheduler_meta.get("environment variables")
+            if variables:
+                submit_description["environment"] = environment_string(variables)
+            if scheduler_meta.get("scitoken issuer"):
+                submit_description["use_oauth_services"] = scheduler_meta[
+                    "scitoken issuer"
+                ]
         accounting_group = scheduler_meta.get("accounting group")
         # Accounting groups are an HTCondor concept.
-        if accounting_group and not isinstance(self.scheduler, Slurm):
+        if accounting_group and not on_slurm:
             user = config.get("condor", "user", fallback=None)
             if user:
                 submit_description["accounting_group_user"] = user
@@ -650,6 +757,28 @@ class BayesLine(Pipeline):
         self.production.job_id = int(cluster_id)
         self.logger.info(f"Submitted job: {self.production.job_id}")
         return int(cluster_id)
+
+    def _container_description(self, scheduler_meta):
+        """Submit entries for running the job script in ``scheduler: container``."""
+        rundir = self.production.rundir
+        needs_data = self._needs_data_service()
+        inputs = []
+        if any(self._meta("data", "data files", ifo) for ifo in self._ifos):
+            inputs.append(self._inputs_directory)
+        description = container_submission(
+            scheduler_meta,
+            inputs,
+            needs_token=needs_data,
+            environment=(
+                {"GWDATAFIND_SERVER": DEFAULT_GWDATAFIND_SERVER} if needs_data else {}
+            ),
+        )
+        outputs = list(self._ifos)
+        for ifo in self._ifos:
+            outputs += [f"bayesline_{ifo}.out", f"bayesline_{ifo}.err"]
+        description["initialdir"] = rundir
+        description["transfer_output_files"] = ",".join(outputs)
+        return description
 
     def resurrect(self):
         """

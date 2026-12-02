@@ -102,6 +102,35 @@ also clears the markers and `<rundir>/asimov-psds/`.
 constant placeholder (0.5926), not an estimate; only bins at and above `fmin` are
 meaningful. Analyses should use the same `minimum frequency`.
 
+## Containers and the Open Science Grid
+
+Set `scheduler: container` to run the job in an apptainer image which provides
+`bayesline` (with `bayesline[all]`); it need not be installed on the submit
+host. HTCondor only.
+
+```yaml
+scheduler:
+  container: osdf:///igwn/cit/staging/<user>/<image>.sif
+  osg: true
+```
+
+| key | effect |
+| --- | --- |
+| `container` | the image. A `/cvmfs/...` path is used in place; anything else is transferred with the job |
+| `osg` | allow the job to run away from the local pool (needs `container`). Otherwise `MY.DESIRED_Sites = "nogrid"` |
+| `desired sites` | the OSG sites to use |
+| `environment variables` | passed to the job. `GWDATAFIND_SERVER` defaults to `https://datafind.igwn.org` when data is fetched |
+| `scitoken issuer` | `use_oauth_services`; `scitokens` is used automatically for `osdf://` images and when data is fetched |
+| `additional files` | extra files to transfer |
+| `analysis executable` | the name of `bayesline` inside the image, if not `bayesline` |
+
+Inputs and outputs are transferred, so nothing relies on a shared filesystem.
+Fetching LVK frames from inside a job on the OSG has not yet been tested.
+
+Without a container the job no longer uses `getenv = true`, which LIGO Data Grid
+pools refuse; it takes `PATH`, `HOME`, `GWDATAFIND_SERVER`, `LAL_DATA_PATH` and
+`NDSSERVER` from the submitting shell.
+
 ## Outputs, and using them
 
 When a run completes, the PSD for each interferometer is written (with any
