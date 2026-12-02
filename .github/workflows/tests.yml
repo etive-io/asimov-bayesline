@@ -69,7 +69,7 @@ jobs:
 
     - name: Check example blueprints against the vocabulary
       run: |
-        asimov vocabulary check --pipeline bayesline examples/*.yaml
+        asimov vocabulary check --pipeline bayesline examples/*.yaml tests/e2e/*.yaml
 
     - name: Check the plugin vocabulary doesn't clash with core
       # Known: `sampler.chains` and `sampler.iterations` duplicate the

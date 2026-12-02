@@ -10,3 +10,5 @@
 - Registers its ledger vocabulary: `bayesline: source`, `sampler: chains` and
   `sampler: iterations` (BayesWave's `likelihood: chains/iterations` are also
   accepted).
+- End-to-end CI workflow on HTCondor, using real GW150914 H1 strain
+  (`tests/data/`, `tests/e2e/`).

@@ -1,0 +1,29 @@
+# A minimal event for the asimov-bayesline end-to-end test: real GW150914 H1
+# strain from GWOSC, vendored as a text file (tests/data), so the test needs
+# no network access or data service.
+#
+# `data.data files.H1` is an absolute path, which only exists once the
+# checkout has landed somewhere, so it can't be a static value: the
+# `H1_STRAIN_FILE_PLACEHOLDER` token is replaced with `sed` (into a temporary
+# copy of this file) immediately before it is applied. Applying a second
+# `kind: event` blueprint for an existing event does not merge fields, so the
+# whole event has to be defined in one shot.
+kind: event
+name: FAKE_BAYESLINE_TEST_EVENT
+interferometers:
+- H1
+event time: 1126259462.4
+likelihood:
+  sample rate: 2048
+  # bayesline's wavelet cleaning needs a segment longer than 4 s. The
+  # trigger sits 2 s before the end, as `bayesline` itself defaults to.
+  segment length: 8
+  segment start: -6
+  minimum frequency:
+    H1: 20
+data:
+  data files:
+    H1: H1_STRAIN_FILE_PLACEHOLDER
+scheduler:
+  accounting group: ligo.dev.o4.cbc.pe.bayeswave
+  request memory: 2048MB

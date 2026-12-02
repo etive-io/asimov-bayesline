@@ -94,6 +94,10 @@ A run is complete once every interferometer has a finite two-column `BWpsd*.dat`
 *and* its `frequency_data*.dat`, which `bayesline` writes afterwards, so a PSD
 that is still being written is never mistaken for a finished one.
 
+**Below `minimum frequency`.** `bayesline` fills every bin below `--fmin` with a
+constant placeholder (0.5926), not an estimate; only bins at and above `fmin` are
+meaningful. Analyses should use the same `minimum frequency`.
+
 ## Outputs, and using them
 
 When a run completes, the PSD for each interferometer is written (with any
@@ -114,8 +118,19 @@ needs:
 
 ## Not yet done
 
-- An end-to-end CI job against a real HTCondor pool (see the `asimov-plugin`
-  skill, §9); the unit tests mock the scheduler.
+- An end-to-end job on Slurm (the HTCondor one is below).
 - XML-format PSDs (`convert_psd_ascii2xml`), which `asimov-bayeswave` also offers.
-- Checking that `BWpsd.dat` has the same normalisation as BayesWave's
-  `glitch_median_PSD_forLI_*.dat` before mixing the two in one project.
+- A direct comparison with BayesWave's `glitch_median_PSD_forLI_*.dat` on the
+  same data, before mixing the two in one project. On real GW150914 H1 strain
+  `BWpsd.dat` agrees with a Welch estimate to within about 10-40% where the
+  spectrum is smooth, so it is a physical one-sided PSD.
+
+## Testing
+
+`pytest` runs the unit tests, which mock the scheduler. The `End-to-end test`
+workflow (`.github/workflows/e2e.yml`) runs the real thing on an HTCondor pool
+(`htcondor/mini`): `asimov init`, apply an event and a production, `asimov manage
+build submit`, wait for real `bayesline` output, run `asimov monitor`, and check
+the production is `finished` with a physical PSD committed to the event
+repository and stored. It analyses 12 s of real GW150914 H1 strain from GWOSC,
+vendored as text in `tests/data/` so the test needs no network or data service.
