@@ -71,13 +71,14 @@ def container_submission(scheduler_meta, input_files, needs_token=False, environ
         "when_to_transfer_output": "ON_EXIT",
         "MY.SingularityImage": f'"{image_in_job}"',
         "MY.SingularityBindCVMFS": "True",
-        "MY.flock_local": "True",
         "requirements": "(HAS_SINGULARITY=?=True)",
     }
     if inputs:
         description["transfer_input_files"] = ",".join(inputs)
 
     if not scheduler_meta.get("osg"):
+        # Not set for OSG jobs: ldas-osg deprecates it.
+        description["MY.flock_local"] = "True"
         description["MY.DESIRED_Sites"] = '"nogrid"'
     elif scheduler_meta.get("desired sites"):
         sites = scheduler_meta["desired sites"]
