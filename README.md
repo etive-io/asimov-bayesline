@@ -49,7 +49,6 @@ fuller blueprint, which is checked in CI with
 | `data: channels: <ifo>` | `--channel` (optional) |
 | `data: data files: <ifo>` | a two-column (time, strain) text file, used instead of fetching (`.gwf`/`.h5`/`.hdf5`/`.hdf` are rejected). `bayesline` takes the file's midpoint as the trigger and ignores `event time`, so `asimov manage build` checks (when the file is visible there; otherwise it warns) that the midpoint is within 0.01 s of `event time`, and the file must extend beyond the segment on both sides |
 | `sampler: seed` | `--seed` |
-| `sampler: sampler kwargs` | any other `bayesline` option, e.g. `psd-range: true`; `true` or an empty value is a bare switch, `false` omits it. Options the plugin sets itself (`file`, `duration`, `ifo`, `source`, `channel`, `post-trigger`, `nyquist`, `fmin`, `tukey-roll`, `chains`, `rjmcmc-steps`, `seed`) are rejected |
 | `supress: <ifo>` | bands (`lower`/`upper`, Hz, `lower` < `upper`; one or a list) set to 1 in the final PSD. Core asimov's vocabulary marks top-level `supress` as owned by BayesWave, so `asimov vocabulary check --pipeline bayesline` reports it as `[foreign]` until asimov shares the term; it is read regardless. `quality: supress:` is also read, as in BayesWave ledgers |
 | `executable` | the `bayesline` executable. If set it must exist: a mistyped path is an error, not a fall back to the `PATH` |
 | `scheduler: request cpus / memory / disk`, `accounting group` | resources. Defaults: one CPU per `bayesline` process, i.e. `chains` (8 unless set) for each interferometer, and 4 GB per interferometer. `accounting group` is HTCondor-only and is ignored on Slurm; `[condor] user` is optional |
@@ -66,6 +65,7 @@ Registered through the `asimov.vocabulary` entry point
 | key | meaning |
 | --- | --- |
 | `bayesline: source` | where `bayesline` fetches strain from when no data file is given: `cluster` (LVK frames; its default) or `open` (GWOSC) |
+| `bayesline: options` | any other `bayesline` option, e.g. `psd-range: true`; `true` or an empty value is a bare switch, `false` omits it. Options the plugin sets itself (`file`, `duration`, `ifo`, `source`, `channel`, `post-trigger`, `nyquist`, `fmin`, `tukey-roll`, `chains`, `rjmcmc-steps`, `seed`) are rejected. `sampler: sampler kwargs` is not read: it is shared with other pipelines, whose settings would reach `bayesline` through inheritance |
 | `sampler: chains` | parallel-tempered chains (`--chains`; bayesline's default is 8) |
 | `sampler: iterations` | RJMCMC iterations per chain (`--rjmcmc-steps`) |
 
@@ -74,8 +74,8 @@ iterations` are accepted too; `sampler:` wins if both are set.
 
 `asimov vocabulary lint` reports `sampler.chains` and `sampler.iterations` as
 duplicates of the `likelihood` terms owned by BayesWave. That is deliberate: the
-proper fix is for asimov to promote them to shared `sampler` terms. CI treats
-that finding as non-blocking until it does.
+proper fix is for asimov to promote them to shared `sampler` terms. CI ignores
+those two findings, and fails on any other, until it does.
 
 ## How it runs
 

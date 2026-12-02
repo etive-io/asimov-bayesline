@@ -46,8 +46,8 @@ BAYESLINE_DEFAULT_CHAINS = 8
 #: ``bayesline`` has exited successfully for it.
 _COMPLETE_MARKER = ".complete"
 
-#: ``bayesline`` flags the plugin sets itself, which ``sampler kwargs`` must
-#: not override.
+#: ``bayesline`` flags the plugin sets itself, which ``bayesline: options``
+#: must not override.
 _MANAGED_FLAGS = frozenset(
     {
         "file",
@@ -254,26 +254,35 @@ class BayesLine(Pipeline):
         for ifo in self._ifos:
             self.minimum_frequency(ifo)
         self._validate_segment()
-        self._check_sampler_kwargs()
+        self._check_options()
         self._check_data_files()
 
     def _validate_segment(self):
         """Raise if the trigger does not lie inside the analysed segment."""
         _ = self.post_trigger
 
-    def _check_sampler_kwargs(self):
+    def _options(self):
         """
-        Raise if ``sampler kwargs`` would override a flag the plugin sets.
+        Extra ``bayesline`` command-line options, from ``bayesline: options``.
+
+        These live in this pipeline's own namespace, not in the shared
+        ``sampler: sampler kwargs``, which other pipelines' settings (bilby's
+        ``nlive``, say) can reach through the ledger's inheritance.
+        """
+        return self._meta("bayesline", "options") or {}
+
+    def _check_options(self):
+        """
+        Raise if ``bayesline: options`` would override a flag the plugin sets.
 
         Keys are compared with underscores read as dashes and any leading
         dashes removed.
         """
-        kwargs = self._meta("sampler", "sampler kwargs") or {}
-        for key in kwargs:
+        for key in self._options():
             flag = str(key).replace("_", "-").lstrip("-")
             if flag in _MANAGED_FLAGS:
                 raise PipelineException(
-                    f"`sampler: sampler kwargs: {key}` would override --{flag}, "
+                    f"`bayesline: options: {key}` would override --{flag}, "
                     "which this plugin sets from other ledger values.",
                     production=self.production.name,
                 )
@@ -378,7 +387,7 @@ class BayesLine(Pipeline):
         -------
         str
         """
-        self._check_sampler_kwargs()
+        self._check_options()
         length = self.segment_length
         rate = float(self.production.meta["likelihood"]["sample rate"])
         data_file = self._meta("data", "data files", ifo)
@@ -413,7 +422,7 @@ class BayesLine(Pipeline):
             if value is not None:
                 args += [flag, str(value)]
 
-        for key, value in (self._meta("sampler", "sampler kwargs") or {}).items():
+        for key, value in self._options().items():
             flag = f"--{key}"
             if value is True or value in ("", None):
                 args.append(flag)

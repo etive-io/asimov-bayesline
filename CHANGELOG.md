@@ -25,12 +25,15 @@
   stuck.
 - `data files`: binary formats are rejected, and the file's midpoint must match
   `event time` (as `bayesline` uses the midpoint as the trigger).
-- An `executable:` which cannot be found is an error; `sampler kwargs` cannot
+- An `executable:` which cannot be found is an error; extra options cannot
   override flags the plugin sets; bad `supress` bands are rejected.
 - `collect_assets()` returns only `<rundir>/asimov-psds/<ifo>-psd.dat`.
 - Sample rates appear as integers in paths and names; the job script forwards
   termination to `bayesline`; `interferometers` may be a single string;
   `__version__` is read from package metadata.
+- Extra `bayesline` options move from the shared `sampler: sampler kwargs` to
+  `bayesline: options`, so other pipelines' sampler settings never reach
+  `bayesline`.
 - CI: vocabulary lint is blocking apart from the two known duplicate terms.
 - README: top-level `supress` is flagged `[foreign]` by asimov's vocabulary check.
 - A memory unit asimov's Slurm scheduler rejects is now reported as a failed

@@ -234,23 +234,33 @@ class TestCommandLine:
         assert "--chains" not in args and "--rjmcmc-steps" not in args
 
     def test_pass_through_options(self, pipeline, mock_production):
-        mock_production.meta["sampler"]["sampler kwargs"] = {
-            "psd-range": True,
-            "write-glitch": "",
-            "linecut": 0.5,
-            "no-tukey": False,
+        mock_production.meta["bayesline"] = {
+            "options": {
+                "psd-range": True,
+                "write-glitch": "",
+                "linecut": 0.5,
+                "no-tukey": False,
+            }
         }
         args = args_of(pipeline, "H1")
         assert "--psd-range" in args and "--write-glitch" in args
         assert args[args.index("--linecut") + 1] == "0.5"
         assert "--no-tukey" not in args
 
+    def test_sampler_kwargs_are_not_passed_to_bayesline(
+        self, pipeline, mock_production
+    ):
+        # `sampler kwargs` is shared: bilby's settings can be inherited here.
+        mock_production.meta["sampler"]["sampler kwargs"] = {"nlive": 1000}
+        assert "--nlive" not in args_of(pipeline, "H1")
+        pipeline.before_config()
+
     @pytest.mark.parametrize(
         "key",
         ["chains", "--chains", "rjmcmc_steps", "post-trigger", "ifo", "file", "seed"],
     )
     def test_managed_flags_cannot_be_overridden(self, pipeline, mock_production, key):
-        mock_production.meta["sampler"]["sampler kwargs"] = {key: 3}
+        mock_production.meta["bayesline"] = {"options": {key: 3}}
         with pytest.raises(PipelineException, match="override"):
             pipeline.command_line("H1")
         with pytest.raises(PipelineException, match="override"):
@@ -261,7 +271,7 @@ class TestCommandLine:
         ["duration", "source", "channel", "nyquist", "fmin", "tukey-roll"],
     )
     def test_every_managed_flag_is_rejected(self, pipeline, mock_production, key):
-        mock_production.meta["sampler"]["sampler kwargs"] = {key: 1}
+        mock_production.meta["bayesline"] = {"options": {key: 1}}
         with pytest.raises(PipelineException):
             pipeline.before_config()
 
