@@ -1,0 +1,37 @@
+# Example analysis blueprint for the bayesline pipeline.
+#
+# Apply with:  asimov apply -f examples/bayesline-analysis.yaml -e <event>
+# Check with:  asimov vocabulary check --pipeline bayesline examples/*.yaml
+#
+# Only `bayesline:` and `sampler: chains/iterations` are specific to this
+# pipeline; everything else uses its standard asimov name, and most of it
+# (event time, interferometers, segment, sample rate, frequencies, channels)
+# is normally inherited from the event rather than set here.
+kind: analysis
+name: generate-psd
+pipeline: bayesline
+comment: A BayesLine PSD for each detector.
+likelihood:
+  sample rate: 2048
+  segment length: 8
+  # Where the segment starts: an absolute GPS time, or an offset from
+  # `event time`.  The trigger must lie inside the segment.
+  segment start: -6
+  minimum frequency:
+    H1: 20
+    L1: 25
+data:
+  channels:
+    H1: H1:GDS-CALIB_STRAIN_CLEAN_AR
+    L1: L1:GDS-CALIB_STRAIN_CLEAN_AR
+sampler:
+  chains: 8
+  iterations: 100000
+  seed: 1234
+  sampler kwargs:
+    psd-range: true
+bayesline:
+  source: cluster
+scheduler:
+  request cpus: 2
+  request memory: 8192MB

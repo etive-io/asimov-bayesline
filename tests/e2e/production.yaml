@@ -1,0 +1,12 @@
+# The real BayesLine production under test. Its config is rendered from
+# asimov_bayesline's bundled config_template by the real `asimov manage
+# build`, not pre-seeded. The sampler settings are deliberately small: about
+# ten seconds of real RJMCMC on 8 s of real H1 strain.
+kind: analysis
+name: generate-psd
+pipeline: bayesline
+comment: BayesLine end-to-end test production (real H1 GWOSC strain, reduced sampler settings)
+status: ready
+sampler:
+  chains: 4
+  iterations: 25000

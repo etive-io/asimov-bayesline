@@ -1,0 +1,176 @@
+name: End-to-end test (real bayesline, Slurm)
+
+on:
+  push:
+    branches: ['**']
+    tags: ['*']
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  e2e-slurm:
+    name: "BayesLine end-to-end test (Slurm)"
+    runs-on: ubuntu-latest
+    # A plain container, like the one .github/scripts/setup-slurm.sh was
+    # written and tested in: no systemd, running as root. Slurm runs inside
+    # it, so the job exercises asimov's own Slurm scheduler against a real
+    # slurmctld, slurmd and slurmdbd.
+    container:
+      image: ubuntu:24.04
+      # slurmd needs a writable /sys/fs/cgroup (see setup-slurm.sh), as the
+      # HTCondor job needs for its own daemons.
+      options: --privileged
+    env:
+      # asimov's Slurm scheduler lists jobs with `squeue --user $USER`, and a
+      # container does not set it.
+      USER: root
+      DEBIAN_FRONTEND: noninteractive
+    defaults:
+      run:
+        shell: bash -e {0}
+    steps:
+
+      - name: Install base tools
+        run: |
+          apt-get update -q
+          apt-get install -y -q git python3 python3-venv python3-pip
+
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Start Slurm
+        run: .github/scripts/setup-slurm.sh root
+
+      - name: Install asimov-bayesline and bayesline
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          python3 -m venv /opt/venv
+          /opt/venv/bin/pip install --upgrade pip
+          # bayesline is installed from PyPI: the jobs run it, and asimov
+          # itself never imports it. It needs no LAL or frame access here,
+          # because the test hands it a text strain file.
+          /opt/venv/bin/pip install -e ".[test]" bayesline
+          echo "/opt/venv/bin" >> "$GITHUB_PATH"
+
+      - name: Set up git
+        run: |
+          git config --global init.defaultBranch master
+          git config --global user.email "you@example.com"
+          git config --global user.name "Your Name"
+
+      - name: Create asimov project
+        run: |
+          mkdir -p e2e_project
+          cd e2e_project
+          asimov init "E2E Test Project (Slurm)"
+
+      - name: Configure asimov for Slurm
+        run: |
+          cd e2e_project
+          test -x /opt/venv/bin/bayesline
+          asimov configuration update pipelines/environment /opt/venv
+          asimov configuration update scheduler/type slurm
+
+      - name: Check asimov.pipelines entry-point discovery
+        run: |
+          python3 -c "
+          from importlib.metadata import entry_points
+          eps = [ep for ep in entry_points(group='asimov.pipelines') if ep.value.startswith('asimov_bayesline')]
+          print('Discovered asimov_bayesline entry points:', eps)
+          assert eps, 'asimov_bayesline is not discoverable'
+          for ep in eps:
+              ep.load()
+              print(f'  {ep.name}: loaded OK')
+          "
+
+      # The same real GW150914 H1 strain as the HTCondor job. The event's
+      # HTCondor accounting group is dropped: it means nothing to Slurm, and
+      # the plugin would then also want a `[condor] user`.
+      - name: Apply the test event
+        run: |
+          cd e2e_project
+          sed -e "s|H1_STRAIN_FILE_PLACEHOLDER|$GITHUB_WORKSPACE/tests/data/H1-GW150914-4096Hz-12s.txt|" \
+              -e '/accounting group:/d' \
+              "$GITHUB_WORKSPACE/tests/e2e/event.yaml" > /tmp/event_resolved.yaml
+          asimov apply -f /tmp/event_resolved.yaml
+
+      - name: Add, build and submit the real BayesLine production
+        run: |
+          cd e2e_project
+          asimov apply -f "$GITHUB_WORKSPACE/tests/e2e/production.yaml" -e FAKE_BAYESLINE_TEST_EVENT
+          asimov manage build submit
+
+      # The job is Slurm's, not HTCondor's: it must show up in Slurm's
+      # accounting under the name asimov gave it. A job still pending when
+      # this runs is not in accounting yet, so poll rather than look once.
+      - name: Confirm the job went through Slurm
+        run: |
+          for _ in $(seq 1 60); do
+            if sacct -X --noheader --format=JobName%60 | grep -q "BayesLine_FAKE_BAYESLINE_TEST_EVENT_generate-psd"; then
+              sacct -X --noheader --format=JobID,JobName%60,State
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "::error::Slurm never recorded the job"
+          squeue; sacct -X --format=JobID,JobName%60,State,ExitCode
+          exit 1
+
+      - name: Wait for real PSD output
+        run: |
+          cd e2e_project
+          for _ in $(seq 1 60); do
+            if ls working/FAKE_BAYESLINE_TEST_EVENT/generate-psd/H1/frequency_data.dat >/dev/null 2>&1; then
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "::error::bayesline produced no output within 10 minutes"
+          squeue; sacct -X --format=JobID,JobName%40,State,ExitCode
+          exit 1
+
+      - name: Verify the PSD is genuinely a physical PSD
+        run: |
+          cd e2e_project
+          python3 "$GITHUB_WORKSPACE/tests/e2e/check_psd.py" working/FAKE_BAYESLINE_TEST_EVENT/generate-psd
+
+      - name: Run asimov monitor until the production finishes
+        run: |
+          cd e2e_project
+          python3 "$GITHUB_WORKSPACE/tests/e2e/monitor_until_finished.py"
+
+      - name: Confirm the production finished and handed on the final PSD
+        run: |
+          cd e2e_project
+          python3 "$GITHUB_WORKSPACE/tests/e2e/check_finished.py"
+
+      - name: Verify the PSD was stored, and Slurm saw the job succeed
+        run: |
+          cd e2e_project
+          find results -name "H1-2048-psd.dat" | grep -q . || { echo "::error::No stored PSD asset found under results/"; exit 1; }
+          sacct -X --noheader --format=JobName%60,State,ExitCode | grep generate-psd | grep -q "COMPLETED"
+
+      - name: Show Slurm logs on failure
+        if: failure()
+        run: |
+          squeue || true
+          sacct -X --format=JobID,JobName%40,State,ExitCode || true
+          tail -n 40 /var/log/slurm/*.log || true
+          tail -n 40 e2e_project/working/FAKE_BAYESLINE_TEST_EVENT/generate-psd/*.out e2e_project/working/FAKE_BAYESLINE_TEST_EVENT/generate-psd/*.err || true
+
+      - name: Archive artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-slurm-debug
+          path: |
+            e2e_project/.asimov/
+            e2e_project/working/
+            e2e_project/checkouts/
+            e2e_project/logs/
+            /var/log/slurm/
+          retention-days: 5

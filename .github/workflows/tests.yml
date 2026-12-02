@@ -1,0 +1,81 @@
+name: Tests
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  test:
+    # asimov depends on htcondor, which only ships Linux wheels.
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
+
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+
+    - name: Set up Python ${{ matrix.python-version }}
+      uses: actions/setup-python@v5
+      with:
+        python-version: ${{ matrix.python-version }}
+
+    - name: Install dependencies
+      run: |
+        python -m pip install --upgrade pip
+        pip install -e ".[dev]"
+
+    - name: Lint with flake8
+      run: |
+        # Stop the build if there are Python syntax errors or undefined names
+        flake8 asimov_bayesline --count --select=E9,F63,F7,F82 --show-source --statistics
+        # Exit-zero treats all errors as warnings
+        flake8 asimov_bayesline --count --exit-zero --max-complexity=10 --max-line-length=100 --statistics
+
+    - name: Check formatting with black
+      run: |
+        black --check asimov_bayesline tests
+
+    - name: Type check with mypy
+      run: |
+        mypy asimov_bayesline --ignore-missing-imports
+      continue-on-error: true
+
+    - name: Test with pytest
+      run: |
+        pytest --cov=asimov_bayesline --cov-report=xml --cov-report=term
+
+  vocabulary:
+    # Checks the example blueprints (and this plugin's registered terms)
+    # against asimov's ledger vocabulary.
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: "3.12"
+
+    - name: Install dependencies
+      run: |
+        python -m pip install --upgrade pip
+        pip install -e .
+
+    - name: Check example blueprints against the vocabulary
+      run: |
+        asimov vocabulary check --pipeline bayesline examples/*.yaml tests/e2e/*.yaml
+
+    - name: Check the plugin vocabulary doesn't clash with core
+      # Known: `sampler.chains` and `sampler.iterations` duplicate the
+      # BayesWave-owned `likelihood.chains` and `likelihood.iterations`. They
+      # are registered deliberately (see the README) until asimov core
+      # promotes them to shared `sampler` terms. Make this blocking again then.
+      continue-on-error: true
+      run: |
+        asimov vocabulary lint

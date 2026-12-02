@@ -1,0 +1,189 @@
+name: End-to-end test (real bayesline)
+
+on:
+  push:
+    branches: ['**']
+    tags: ['*']
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  e2e:
+    name: "BayesLine end-to-end test (HTCondor)"
+    runs-on: ubuntu-latest
+    container:
+      image: htcondor/mini:latest
+      options: --privileged
+    defaults:
+      run:
+        shell: bash -el {0}
+    steps:
+
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - uses: etive-io/actions/setup-htcondor@v1
+
+      - name: Install base tools
+        run: |
+          yum install -y sudo git
+
+      - name: Create submit user
+        uses: etive-io/actions/create-submit-user@v1
+
+      - name: Ensure submituser can access workspace
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/e2e_project"
+          chmod -R a+rwX "$GITHUB_WORKSPACE"
+
+      - name: Setup asimov-bayesline Environment
+        uses: ./.github/actions/setup-bayesline-env
+        with:
+          python-version: "3.11"
+
+      - name: Set up git
+        run: |
+          su - submituser <<SUBMITUSER
+          set -euo pipefail
+          git config --global init.defaultBranch master
+          git config --global user.email "you@example.com"
+          git config --global user.name "Your Name"
+          SUBMITUSER
+
+      - name: Create asimov project
+        uses: etive-io/actions/run-asimov-command@v1
+        with:
+          script: cd e2e_project && asimov init "E2E Test Project"
+
+      - name: Configure asimov environment and condor user
+        uses: etive-io/actions/run-asimov-command@v1
+        with:
+          script: |
+            cd e2e_project
+            if [ -z "$CONDA_PREFIX" ] || [ ! -x "$CONDA_PREFIX/bin/bayesline" ]; then
+              echo "::error::CONDA_PREFIX ('$CONDA_PREFIX') does not contain bin/bayesline" >&2
+              exit 1
+            fi
+            asimov configuration update pipelines/environment "$CONDA_PREFIX"
+            asimov configuration update condor/user submituser
+
+      - name: Diagnose asimov.pipelines entry-point discovery as submituser
+        uses: etive-io/actions/run-asimov-command@v1
+        with:
+          script: |
+            python3 -c "
+            from importlib.metadata import entry_points
+            eps = [ep for ep in entry_points(group='asimov.pipelines') if ep.value.startswith('asimov_bayesline')]
+            print('Discovered asimov_bayesline entry points:', eps)
+            assert eps, 'asimov_bayesline is not discoverable by submituser'
+            for ep in eps:
+                ep.load()
+                print(f'  {ep.name}: loaded OK')
+            "
+
+      # BayesLine needs no upstream pipeline: it is the PSD-estimation step
+      # itself. It reads real GW150914 H1 strain from GWOSC, vendored as a
+      # text file in tests/data, so the test needs no network access or data
+      # service. (bayesline fetches its own data in real use; --file is its
+      # supported way to analyse data you already have.)
+      #
+      # NOTE: etive-io/actions/run-asimov-command@v1 feeds this whole
+      # script to `su - submituser <<SUBMITUSER ... SUBMITUSER` with an
+      # *unquoted* heredoc delimiter, so bash expands any $VARIABLEs and
+      # $(...) in it once, up front, in the outer (root) shell -- before any
+      # `cd` in the script has run. $GITHUB_WORKSPACE is safe (a real,
+      # stable job-level env var); $PWD is not. Build absolute paths from
+      # $GITHUB_WORKSPACE, and keep shell variables and subshells out of
+      # these scripts (use Python for anything with logic).
+      - name: Apply the test event
+        uses: etive-io/actions/run-asimov-command@v1
+        with:
+          script: |
+            cd e2e_project
+            sed "s|H1_STRAIN_FILE_PLACEHOLDER|$GITHUB_WORKSPACE/tests/data/H1-GW150914-4096Hz-12s.txt|" \
+              "$GITHUB_WORKSPACE/tests/e2e/event.yaml" > /tmp/event_resolved.yaml
+            asimov apply -f /tmp/event_resolved.yaml
+
+      # The config is rendered from asimov_bayesline's bundled
+      # config_template by the real `asimov manage build` -- not
+      # pre-seeded -- so this also exercises before_config and the template.
+      - name: Add, build and submit the real BayesLine production
+        uses: etive-io/actions/run-asimov-command@v1
+        with:
+          script: |
+            cd e2e_project
+            asimov apply -f "$GITHUB_WORKSPACE/tests/e2e/production.yaml" -e FAKE_BAYESLINE_TEST_EVENT
+            asimov manage build submit
+
+      - name: Inspect the generated job
+        uses: etive-io/actions/run-asimov-command@v1
+        with:
+          script: |
+            cd e2e_project
+            find working/FAKE_BAYESLINE_TEST_EVENT/generate-psd -maxdepth 1
+            echo "--- run_bayesline.sh ---"
+            cat working/FAKE_BAYESLINE_TEST_EVENT/generate-psd/run_bayesline.sh
+            # One real bayesline command for the detector, reading the
+            # vendored strain file, not a stub.
+            grep -q "bin/bayesline --file .*H1-GW150914-4096Hz-12s.txt" working/FAKE_BAYESLINE_TEST_EVENT/generate-psd/run_bayesline.sh
+
+      # frequency_data.dat is the last file bayesline writes, after BWpsd.dat,
+      # and is what detect_completion() waits for too: reaching it means
+      # HTCondor genuinely ran bayesline's RJMCMC end to end.
+      - name: Wait for real PSD output
+        uses: etive-io/actions/wait-for-files@v1
+        with:
+          patterns: "H1/frequency_data.dat"
+          directory: "working/FAKE_BAYESLINE_TEST_EVENT/generate-psd"
+          timeout: "600"
+          interval: "15"
+          working-directory: "e2e_project"
+
+      - name: Verify the PSD is genuinely a physical PSD
+        uses: etive-io/actions/run-asimov-command@v1
+        with:
+          script: |
+            cd e2e_project
+            python3 "$GITHUB_WORKSPACE/tests/e2e/check_psd.py" working/FAKE_BAYESLINE_TEST_EVENT/generate-psd
+
+      # The checks are in tests/e2e/*.py, shared with the Slurm workflow so
+      # both schedulers are held to the same assertions. They are Python
+      # scripts rather than inline shell because of the heredoc expansion
+      # described above.
+      - name: Run asimov monitor until the production finishes
+        uses: etive-io/actions/run-asimov-command@v1
+        with:
+          script: |
+            cd e2e_project
+            python3 "$GITHUB_WORKSPACE/tests/e2e/monitor_until_finished.py"
+
+      - name: Confirm the production finished and handed on the final PSD
+        uses: etive-io/actions/run-asimov-command@v1
+        with:
+          script: |
+            cd e2e_project
+            python3 "$GITHUB_WORKSPACE/tests/e2e/check_finished.py"
+
+      - name: Verify the PSD was stored
+        uses: etive-io/actions/run-asimov-command@v1
+        with:
+          script: |
+            cd e2e_project
+            find results -iname "*psd*"
+            find results -name "H1-2048-psd.dat" | grep -q . || { echo "::error::No stored PSD asset found under results/"; exit 1; }
+
+      - name: Archive artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-debug
+          path: |
+            e2e_project/.asimov/
+            e2e_project/working/
+            e2e_project/checkouts/
+            e2e_project/logs/
+          retention-days: 5

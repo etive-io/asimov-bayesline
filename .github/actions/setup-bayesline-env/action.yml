@@ -1,0 +1,48 @@
+name: 'Setup asimov-bayesline Environment'
+description: 'Install asimov-bayesline (and asimov and bayesline) into a conda environment'
+inputs:
+  python-version:
+    description: 'Python version to use'
+    default: '3.11'
+    required: false
+runs:
+  using: "composite"
+  steps:
+    - name: Set up conda environment
+      uses: conda-incubator/setup-miniconda@v3
+      with:
+        miniconda-version: "latest"
+        auto-activate-base: false
+        python-version: ${{ inputs.python-version }}
+        activate-environment: asimov
+        channels: conda-forge
+        use-mamba: true
+
+    - name: Install asimov-bayesline and bayesline
+      shell: bash -e {0}
+      run: |
+        git config --global --add safe.directory "${GITHUB_WORKSPACE}"
+        CONDA_BASE="$("${CONDA_EXE:-conda}" info --base)"
+        CONDA_PYTHON="${CONDA_BASE}/envs/asimov/bin/python"
+        "$CONDA_PYTHON" -m ensurepip --upgrade
+        # htcondor is pulled in transitively via asimov. The 25.14.x Python
+        # bindings fail to authenticate to htcondor/mini's schedd (every
+        # method, including FS, is rejected with AUTHENTICATE:1003), so
+        # asimov's Schedd().submit() never reaches the queue. 25.13.2 works
+        # against the same image. Pin until the bindings are fixed.
+        #
+        # bayesline is installed from PyPI: the jobs run it, and asimov
+        # itself never imports it. `bayesline` needs no LAL or frame access
+        # here, because the test hands it a text strain file.
+        "$CONDA_PYTHON" -m pip install --force-reinstall -e ".[test]" bayesline "htcondor<25.14"
+        # An editable install's metadata (entry_points.txt etc.) is written
+        # subject to the current process umask. This step runs as root, and
+        # under a restrictive root umask the dist-info can end up unreadable
+        # by `submituser` -- which silently drops this package's
+        # `asimov.pipelines` entry point (asimov's own plugin loader catches
+        # and swallows the failure) rather than erroring here. Force
+        # everything world-readable so submituser can always see it.
+        chmod -R a+rX "$CONDA_BASE/envs/asimov"
+        echo "Installed asimov-bayesline from: $("$CONDA_PYTHON" -c 'import asimov_bayesline; print(asimov_bayesline.__file__)')"
+        echo "Installed asimov from: $("$CONDA_PYTHON" -c 'import asimov; print(asimov.__file__)')"
+        echo "Installed bayesline at: $("$CONDA_PYTHON" -c 'import shutil; print(shutil.which("bayesline"))')"
