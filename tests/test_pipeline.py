@@ -642,7 +642,9 @@ class TestContainer:
         )
         assert description["MY.DESIRED_Sites"] == '"CIT,NIKHEF"'
         assert "OMP_NUM_THREADS=1" in description["environment"]
-        assert "GWDATAFIND_SERVER=https://datafind.igwn.org" in description["environment"]
+        assert (
+            "GWDATAFIND_SERVER=https://datafind.igwn.org" in description["environment"]
+        )
 
     def test_osg_without_sites_is_unrestricted(self, submit):
         assert "MY.DESIRED_Sites" not in submit(container=self.IMAGE, osg=True)
@@ -690,9 +692,7 @@ class TestContainer:
         stand_in.write_text('#!/bin/bash\ntest -f "$2"\n')
         stand_in.chmod(0o755)
         environment = dict(os.environ, PATH=f"{bin_directory}:{os.environ['PATH']}")
-        subprocess.run(
-            ["./run_bayesline.sh"], cwd=scratch, env=environment, check=True
-        )
+        subprocess.run(["./run_bayesline.sh"], cwd=scratch, env=environment, check=True)
         for ifo in ("H1", "L1"):
             assert (scratch / ifo / ".complete").exists()
 

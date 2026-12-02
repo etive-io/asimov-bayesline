@@ -27,13 +27,17 @@ def environment_string(variables):
     entries = []
     for name, value in variables.items():
         value = str(value).replace('"', '""')
-        if not value or any(character.isspace() or character == "'" for character in value):
+        if not value or any(
+            character.isspace() or character == "'" for character in value
+        ):
             value = "'" + value.replace("'", "''") + "'"
         entries.append(f"{name}={value}")
     return '"' + " ".join(entries) + '"'
 
 
-def container_submission(scheduler_meta, input_files, needs_token=False, environment=None):
+def container_submission(
+    scheduler_meta, input_files, needs_token=False, environment=None
+):
     """
     The submit description entries for a job run in ``scheduler: container``.
 
