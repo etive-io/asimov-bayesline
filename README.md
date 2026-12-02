@@ -47,11 +47,12 @@ fuller blueprint, which is checked in CI with
 | `likelihood: minimum frequency` | `--fmin`. A per-detector dict: each detector's run uses its own value |
 | `likelihood: roll off time` | `--tukey-roll` (optional) |
 | `data: channels: <ifo>` | `--channel` (optional) |
-| `data: data files: <ifo>` | a two-column (time, strain) text file, used instead of fetching. Its midpoint is taken as the trigger, so it must extend beyond the segment on both sides |
+| `data: data files: <ifo>` | a two-column (time, strain) text file, used instead of fetching (`.gwf`/`.h5`/`.hdf5`/`.hdf` are rejected). `bayesline` takes the file's midpoint as the trigger and ignores `event time`, so `asimov manage build` checks (when the file is visible there; otherwise it warns) that the midpoint is within 0.01 s of `event time`, and the file must extend beyond the segment on both sides |
 | `sampler: seed` | `--seed` |
-| `sampler: sampler kwargs` | any other `bayesline` option, e.g. `psd-range: true`; `true` or an empty value is a bare switch, `false` omits it |
-| `supress: <ifo>` | bands (`lower`/`upper`, Hz; one or a list) set to 1 in the final PSD. `quality: supress:` is still read, as in BayesWave ledgers |
-| `scheduler: request cpus / memory / disk`, `accounting group` | resources. Defaults: one CPU and 4 GB per interferometer |
+| `sampler: sampler kwargs` | any other `bayesline` option, e.g. `psd-range: true`; `true` or an empty value is a bare switch, `false` omits it. Options the plugin sets itself (`file`, `duration`, `ifo`, `source`, `channel`, `post-trigger`, `nyquist`, `fmin`, `tukey-roll`, `chains`, `rjmcmc-steps`, `seed`) are rejected |
+| `supress: <ifo>` | bands (`lower`/`upper`, Hz, `lower` < `upper`; one or a list) set to 1 in the final PSD. Core asimov's vocabulary marks top-level `supress` as owned by BayesWave, so `asimov vocabulary check --pipeline bayesline` reports it as `[foreign]` until asimov shares the term; it is read regardless. `quality: supress:` is also read, as in BayesWave ledgers |
+| `executable` | the `bayesline` executable. If set it must exist: a mistyped path is an error, not a fall back to the `PATH` |
+| `scheduler: request cpus / memory / disk`, `accounting group` | resources. Defaults: one CPU per `bayesline` process, i.e. `chains` (8 unless set) for each interferometer, and 4 GB per interferometer. `accounting group` is HTCondor-only and is ignored on Slurm; `[condor] user` is optional |
 
 `likelihood: segment length`, `segment start`, `sample rate`, `minimum frequency`,
 `event time` and `interferometers` have no defaults: `asimov manage build` stops
@@ -88,11 +89,14 @@ any does. Output is in `<rundir>/<ifo>/`, with logs `bayesline_<ifo>.out/.err` i
 
 **No checkpointing.** `bayesline` has no checkpoint: if a job leaves the
 scheduler unfinished it is resubmitted (at most five times) and starts again from
-the beginning.
+the beginning. After the fifth the production is marked stuck.
 
-A run is complete once every interferometer has a finite two-column `BWpsd*.dat`
-*and* its `frequency_data*.dat`, which `bayesline` writes afterwards, so a PSD
-that is still being written is never mistaken for a finished one.
+A run is complete once every interferometer has a `.complete` marker (which the
+job script writes only when that detector's `bayesline` exits 0) *and* a finite
+two-column `BWpsd*.dat` *and* its `frequency_data*.dat`. The marker means output
+left over from an earlier submission is never mistaken for a finished run (asimov
+checks for completion while a job is still running); `manage build`/`submit`
+also clears the markers and `<rundir>/asimov-psds/`.
 
 **Below `minimum frequency`.** `bayesline` fills every bin below `--fmin` with a
 constant placeholder (0.5926), not an estimate; only bins at and above `fmin` are
@@ -101,9 +105,15 @@ meaningful. Analyses should use the same `minimum frequency`.
 ## Outputs, and using them
 
 When a run completes, the PSD for each interferometer is written (with any
-suppression applied) to `<category>/psds/<sample rate>/<ifo>-psd.dat` in the
-event repository, copied to the asimov store, and the production is marked
-`finished`. It is also returned by `collect_assets()["psds"]`.
+suppression applied) to `<rundir>/asimov-psds/<ifo>-psd.dat`, committed to
+`<category>/psds/<sample rate>/<ifo>-psd.dat` in the event repository, copied to
+the asimov store, and the production is marked `finished`. If any detector has no
+PSD or a commit fails, the production is marked `stuck` instead.
+
+`collect_assets()["psds"]` returns only this production's own
+`<rundir>/asimov-psds/<ifo>-psd.dat`. The repository path is shared by every
+production of the event (a later production would overwrite it), so it is not
+used to hand PSDs on.
 
 Post-processing and anything which uses the PSDs is a separate production with
 a `needs:` dependency, which finds them through `production.psds`:

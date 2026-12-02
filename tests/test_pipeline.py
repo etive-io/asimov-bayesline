@@ -12,6 +12,7 @@ from asimov.pipeline import PipelineException
 from liquid import Liquid
 
 from asimov_bayesline import BayesLine
+from asimov_bayesline.bayesline import BAYESLINE_DEFAULT_CHAINS
 from tests.conftest import write_outputs
 
 
@@ -110,6 +111,51 @@ class TestBeforeConfig:
         assert mock_production.meta == before
 
 
+DATA_FILE = os.path.join(
+    os.path.dirname(__file__), "data", "H1-GW150914-4096Hz-12s.txt"
+)
+
+
+class TestDataFiles:
+    def test_the_vendored_file_is_centred_on_the_event(self, pipeline, mock_production):
+        mock_production.meta["data"]["data files"] = {"H1": DATA_FILE}
+        pipeline.before_config()
+
+    @pytest.mark.parametrize("suffix", [".gwf", ".h5", ".hdf5", ".hdf", ".GWF"])
+    def test_binary_formats_are_rejected(self, pipeline, mock_production, suffix):
+        mock_production.meta["data"]["data files"] = {"H1": f"/data/H1{suffix}"}
+        with pytest.raises(PipelineException, match="two-column text"):
+            pipeline.before_config()
+
+    def test_midpoint_must_match_the_event_time(self, pipeline, mock_production):
+        mock_production.meta["data"]["data files"] = {"H1": DATA_FILE}
+        mock_production.meta["event time"] = 1126259462.0
+        mock_production.meta["likelihood"]["segment start"] = -4
+        with pytest.raises(PipelineException, match="midpoint"):
+            pipeline.before_config()
+
+    def test_a_file_which_is_not_there_is_skipped(
+        self, pipeline, mock_production, caplog
+    ):
+        mock_production.meta["data"]["data files"] = {"H1": "/nowhere/H1.txt"}
+        pipeline.before_config()
+        assert "cannot be checked" in caplog.text
+
+    def test_an_unreadable_file_is_rejected(self, pipeline, mock_production, tmp_path):
+        bad = tmp_path / "bad.txt"
+        bad.write_text("# nothing\nnot numbers\n")
+        mock_production.meta["data"]["data files"] = {"H1": str(bad)}
+        with pytest.raises(PipelineException, match="readable"):
+            pipeline.before_config()
+
+    def test_a_short_file_is_rejected(self, pipeline, mock_production, tmp_path):
+        bad = tmp_path / "short.txt"
+        bad.write_text("1126259462.4 1e-20\n")
+        mock_production.meta["data"]["data files"] = {"H1": str(bad)}
+        with pytest.raises(PipelineException, match="readable"):
+            pipeline.before_config()
+
+
 class TestSegment:
     def test_post_trigger_from_absolute_start(self, pipeline):
         assert pipeline.post_trigger == pytest.approx(4.0)
@@ -199,6 +245,30 @@ class TestCommandLine:
         assert args[args.index("--linecut") + 1] == "0.5"
         assert "--no-tukey" not in args
 
+    @pytest.mark.parametrize(
+        "key",
+        ["chains", "--chains", "rjmcmc_steps", "post-trigger", "ifo", "file", "seed"],
+    )
+    def test_managed_flags_cannot_be_overridden(self, pipeline, mock_production, key):
+        mock_production.meta["sampler"]["sampler kwargs"] = {key: 3}
+        with pytest.raises(PipelineException, match="override"):
+            pipeline.command_line("H1")
+        with pytest.raises(PipelineException, match="override"):
+            pipeline.before_config()
+
+    @pytest.mark.parametrize(
+        "key",
+        ["duration", "source", "channel", "nyquist", "fmin", "tukey-roll"],
+    )
+    def test_every_managed_flag_is_rejected(self, pipeline, mock_production, key):
+        mock_production.meta["sampler"]["sampler kwargs"] = {key: 1}
+        with pytest.raises(PipelineException):
+            pipeline.before_config()
+
+    def test_a_single_detector_string(self, pipeline, mock_production):
+        mock_production.meta["interferometers"] = "H1"
+        assert pipeline._ifos == ["H1"]
+
 
 class TestConfigRendering:
     def test_one_command_per_detector(self, pipeline, mock_production):
@@ -228,10 +298,11 @@ class TestBuildDag:
         assert os.stat(script).st_mode & stat.S_IXUSR
         text = open(script).read()
         for ifo in ("H1", "L1"):
-            assert f"cd {rundir}/{ifo} && exec {fake_executable}" in text
+            assert f"cd {rundir}/{ifo} && {fake_executable}" in text
             assert os.path.isdir(os.path.join(rundir, ifo))
         assert "--channel L1:GDS-CALIB_STRAIN_CLEAN_AR" in text
         assert "wait" in text and "exit $status" in text
+        assert "trap" in text and "kill 0" in text
 
     def test_script_is_valid_shell(
         self, pipeline, mock_production, config_file, fake_executable
@@ -252,6 +323,48 @@ class TestBuildDag:
         monkeypatch.setattr(pipeline, "_executable", lambda: str(exe))
         script = pipeline.build_dag()
         assert subprocess.run([script]).returncode == 1
+        # Only the detector which succeeded is marked complete.
+        rundir = mock_production.rundir
+        assert os.path.exists(os.path.join(rundir, "H1", ".complete"))
+        assert not os.path.exists(os.path.join(rundir, "L1", ".complete"))
+
+    def test_script_marks_every_detector_when_all_succeed(
+        self, pipeline, mock_production, config_file, tmp_path, monkeypatch
+    ):
+        import subprocess
+
+        exe = tmp_path / "fine"
+        exe.write_text("#!/bin/bash\nexit 0\n")
+        exe.chmod(0o755)
+        monkeypatch.setattr(pipeline, "_executable", lambda: str(exe))
+        assert subprocess.run([pipeline.build_dag()]).returncode == 0
+        for ifo in ("H1", "L1"):
+            assert os.path.exists(
+                os.path.join(mock_production.rundir, ifo, ".complete")
+            )
+
+    def test_rebuilding_clears_stale_completion(
+        self, pipeline, mock_production, config_file, fake_executable
+    ):
+        rundir = mock_production.rundir
+        for ifo in ("H1", "L1"):
+            write_outputs(os.path.join(rundir, ifo))
+        os.makedirs(os.path.join(rundir, "asimov-psds"))
+        open(os.path.join(rundir, "asimov-psds", "H1-psd.dat"), "w").close()
+        assert pipeline.detect_completion()
+        pipeline.build_dag()
+        assert not pipeline.detect_completion()
+        assert not os.path.exists(os.path.join(rundir, "H1", ".complete"))
+        assert not os.path.exists(os.path.join(rundir, "asimov-psds"))
+        assert pipeline.collect_assets() == {"psds": {}}
+
+    def test_dryrun_leaves_completion_alone(
+        self, pipeline, mock_production, config_file, fake_executable
+    ):
+        for ifo in ("H1", "L1"):
+            write_outputs(os.path.join(mock_production.rundir, ifo))
+        pipeline.build_dag(dryrun=True)
+        assert pipeline.detect_completion()
 
     def test_script_succeeds_if_all_succeed(
         self, pipeline, mock_production, config_file, tmp_path, monkeypatch
@@ -301,6 +414,33 @@ class TestBuildDag:
         with pytest.raises(PipelineException, match="bayesline executable"):
             pipeline._executable()
 
+    def test_a_mistyped_explicit_executable_does_not_fall_back(
+        self, pipeline, mock_production, monkeypatch, mock_config
+    ):
+        mock_production.meta["executable"] = "/nowhere/bayesline"
+        monkeypatch.setattr(
+            "asimov_bayesline.bayesline.shutil.which",
+            lambda name: None if name.startswith("/nowhere") else "/usr/bin/bayesline",
+        )
+        with pytest.raises(PipelineException, match="/nowhere/bayesline"):
+            pipeline._executable()
+
+    def test_explicit_executable_is_used(
+        self, pipeline, mock_production, monkeypatch, mock_config, tmp_path
+    ):
+        exe = tmp_path / "mine"
+        exe.write_text("#!/bin/sh\n")
+        exe.chmod(0o755)
+        mock_production.meta["executable"] = str(exe)
+        assert pipeline._executable() == str(exe)
+
+    def test_environment_is_the_default(self, pipeline, monkeypatch, mock_config):
+        monkeypatch.setattr(
+            "asimov_bayesline.bayesline.shutil.which",
+            lambda name: name if name == "/opt/conda/bin/bayesline" else None,
+        )
+        assert pipeline._executable() == "/opt/conda/bin/bayesline"
+
 
 class RecordingScheduler:
     def __init__(self, job_id=42, error=None):
@@ -328,16 +468,27 @@ class TestSubmit:
         assert mock_production.job_id == 42
         assert mock_production.status == "running"
 
-    def test_resources_default_per_detector(
+    def test_resources_default_per_chain_and_detector(
         self, pipeline, mock_production, config_file, fake_executable, monkeypatch
     ):
         scheduler = RecordingScheduler()
         monkeypatch.setattr(pipeline, "_scheduler", scheduler)
         pipeline.submit_dag()
         kwargs = scheduler.jobs[0].kwargs
-        assert kwargs["cpus"] == "2"
+        # Two detectors, four chains (from the ledger) each.
+        assert kwargs["cpus"] == "8"
         assert kwargs["memory"] == "8192MB"
         assert kwargs["batch_name"] == "BayesLine/GW150914/generate-psd"
+
+    def test_cpus_default_to_bayesline_default_chains(
+        self, pipeline, mock_production, config_file, fake_executable, monkeypatch
+    ):
+        del mock_production.meta["sampler"]["chains"]
+        scheduler = RecordingScheduler()
+        monkeypatch.setattr(pipeline, "_scheduler", scheduler)
+        pipeline.submit_dag()
+        assert BAYESLINE_DEFAULT_CHAINS == 8
+        assert scheduler.jobs[0].kwargs["cpus"] == str(2 * BAYESLINE_DEFAULT_CHAINS)
 
     def test_scheduler_resources_and_accounting_passthrough(
         self, pipeline, mock_production, config_file, fake_executable, monkeypatch
@@ -354,6 +505,41 @@ class TestSubmit:
         assert kwargs["disk"] == "2GB"
         assert kwargs["accounting_group"] == "ligo.dev.o4.cbc.pe.bayeswave"
         assert kwargs["accounting_group_user"] == "test.user"
+
+    def test_slurm_gets_no_accounting_group(
+        self, pipeline, mock_production, config_file, fake_executable, monkeypatch
+    ):
+        from asimov.scheduler import Slurm
+
+        class RecordingSlurm(RecordingScheduler, Slurm):
+            def __init__(self):
+                RecordingScheduler.__init__(self)
+
+        monkeypatch.setattr(pipeline, "_scheduler", RecordingSlurm())
+        pipeline.submit_dag()
+        kwargs = pipeline.scheduler.jobs[0].kwargs
+        assert "accounting_group" not in kwargs
+        assert "accounting_group_user" not in kwargs
+
+    def test_no_condor_user_omits_only_the_user(
+        self,
+        pipeline,
+        mock_production,
+        config_file,
+        fake_executable,
+        monkeypatch,
+        mock_config,
+    ):
+        monkeypatch.setattr(
+            "asimov_bayesline.bayesline.config.get",
+            lambda section, key, **kw: kw.get("fallback"),
+        )
+        scheduler = RecordingScheduler()
+        monkeypatch.setattr(pipeline, "_scheduler", scheduler)
+        pipeline.submit_dag()
+        kwargs = scheduler.jobs[0].kwargs
+        assert kwargs["accounting_group"] == "ligo.dev.o4.cbc.pe.bayeswave"
+        assert "accounting_group_user" not in kwargs
 
     def test_dryrun_skips_submission(
         self,
@@ -398,7 +584,11 @@ class TestResurrect:
         submitted = []
         monkeypatch.setattr(pipeline, "submit_dag", lambda: submitted.append(1))
         before = copy.deepcopy(mock_production.meta)
-        for _ in range(BayesLine.MAX_RESURRECTIONS + 3):
+        for _ in range(BayesLine.MAX_RESURRECTIONS):
+            pipeline.resurrect()
+        with pytest.raises(
+            PipelineException, match=f"{BayesLine.MAX_RESURRECTIONS} attempts"
+        ):
             pipeline.resurrect()
         assert len(submitted) == BayesLine.MAX_RESURRECTIONS
         assert mock_production.meta == before
@@ -438,6 +628,17 @@ class TestCompletion:
         write_outputs(d, psd=False)
         np.savetxt(os.path.join(d, "BWpsd_components.dat"), np.ones((4, 4)))
         assert pipeline._original_psds() == {}
+
+    def test_old_outputs_without_the_marker_are_not_complete(
+        self, pipeline, mock_production
+    ):
+        for ifo in ("H1", "L1"):
+            write_outputs(os.path.join(mock_production.rundir, ifo), marker=False)
+        assert not pipeline.detect_completion()
+        open(os.path.join(mock_production.rundir, "H1", ".complete"), "w").close()
+        assert not pipeline.detect_completion()
+        open(os.path.join(mock_production.rundir, "L1", ".complete"), "w").close()
+        assert pipeline.detect_completion()
 
     def test_truncated_psd_is_not_complete(self, pipeline, mock_production):
         for ifo in ("H1", "L1"):
@@ -487,26 +688,81 @@ class TestPSDs:
         h1 = np.loadtxt(pipeline.finalise_psds()["H1"])
         assert np.all(h1[:, 1] == 1.0)
 
-    def test_collect_assets_prefers_the_final_psd(self, pipeline, mock_production):
+    def test_collect_assets_ignores_raw_output(self, pipeline, mock_production):
         self._finish(mock_production)
-        assert pipeline.collect_assets()["psds"]["H1"].endswith(
-            "BWpsd_H1_1126259462.dat"
-        )
+        assert pipeline.collect_assets() == {"psds": {}}
         pipeline.finalise_psds()
-        assert pipeline.collect_assets()["psds"]["H1"].endswith(
-            "asimov-psds/H1-psd.dat"
-        )
+        psds = pipeline.collect_assets()["psds"]
+        assert set(psds) == {"H1", "L1"}
+        assert psds["H1"].endswith("asimov-psds/H1-psd.dat")
 
-    def test_collect_assets_prefers_the_repository(self, pipeline, mock_production):
+    def test_collect_assets_ignores_the_shared_repository_copy(
+        self, pipeline, mock_production
+    ):
         self._finish(mock_production)
         repo = os.path.join(
             mock_production.event.repository.directory, "analyses", "psds", "2048"
         )
         os.makedirs(repo)
         np.savetxt(os.path.join(repo, "H1-psd.dat"), np.ones((3, 2)))
-        assert pipeline.collect_assets()["psds"]["H1"] == os.path.join(
-            repo, "H1-psd.dat"
-        )
+        assert pipeline.collect_assets() == {"psds": {}}
+
+    def test_integral_float_sample_rate_is_an_int_in_names(
+        self, pipeline, mock_production
+    ):
+        self._finish(mock_production)
+        mock_production.meta["likelihood"]["sample rate"] = 2048.0
+        pipeline.finalise_psds()
+        calls = mock_production.event.repository.add_file.call_args_list
+        assert calls[0].args[1] == "analyses/psds/2048/H1-psd.dat"
+
+    def test_store_assets_names_use_the_integer_rate(
+        self, pipeline, mock_production, monkeypatch
+    ):
+        self._finish(mock_production)
+        pipeline.finalise_psds()
+        mock_production.meta["likelihood"]["sample rate"] = 2048.0
+        names = []
+
+        class FakeStore:
+            def __init__(self, root):
+                pass
+
+            def add_file(self, event, production, file, new_name):
+                names.append(new_name)
+
+        monkeypatch.setattr("asimov_bayesline.bayesline.Store", FakeStore)
+        pipeline.store_assets()
+        assert sorted(names) == ["H1-2048-psd.dat", "L1-2048-psd.dat"]
+
+    @pytest.mark.parametrize(
+        "band",
+        [
+            {"lower": 10},
+            {"upper": 10},
+            {"lower": 20, "upper": 20},
+            {"lower": 30, "upper": 20},
+            {"lower": "a", "upper": 20},
+        ],
+    )
+    def test_bad_suppression_bands_are_rejected(self, pipeline, mock_production, band):
+        self._finish(mock_production)
+        mock_production.meta["supress"] = {"H1": [band]}
+        with pytest.raises(PipelineException):
+            pipeline.finalise_psds()
+
+    def test_finalise_fails_for_a_detector_without_a_psd(
+        self, pipeline, mock_production
+    ):
+        write_outputs(os.path.join(mock_production.rundir, "H1"), "_H1_1126259462")
+        with pytest.raises(PipelineException, match="L1 has no PSD"):
+            pipeline.finalise_psds()
+
+    def test_finalise_fails_if_a_commit_fails(self, pipeline, mock_production):
+        self._finish(mock_production)
+        mock_production.event.repository.add_file.side_effect = RuntimeError("git")
+        with pytest.raises(PipelineException, match="could not be committed"):
+            pipeline.finalise_psds()
 
     def test_collect_assets_before_anything_has_run(self, pipeline):
         assert pipeline.collect_assets() == {"psds": {}}
@@ -533,11 +789,35 @@ class TestPSDs:
         assert mock_production.status == "finished"
         assert mock_production.meta == before
 
-    def test_after_completion_survives_a_repository_failure(
+    def test_after_completion_is_stuck_on_a_repository_failure(
         self, pipeline, mock_production, monkeypatch
     ):
         self._finish(mock_production)
         mock_production.event.repository.add_file.side_effect = RuntimeError("git")
+        stored = []
+        monkeypatch.setattr(pipeline, "store_assets", lambda: stored.append(1))
+        mock_production.status = "finished"
+        pipeline.after_completion()
+        assert mock_production.status == "stuck"
+        assert stored == []
+
+    def test_after_completion_is_stuck_on_a_missing_detector(
+        self, pipeline, mock_production, monkeypatch
+    ):
+        write_outputs(os.path.join(mock_production.rundir, "H1"), "_H1_1126259462")
         monkeypatch.setattr(pipeline, "store_assets", lambda: None)
+        mock_production.status = "finished"
+        pipeline.after_completion()
+        assert mock_production.status == "stuck"
+
+    def test_after_completion_survives_a_store_failure(
+        self, pipeline, mock_production, monkeypatch
+    ):
+        self._finish(mock_production)
+
+        def fail():
+            raise RuntimeError("store")
+
+        monkeypatch.setattr(pipeline, "store_assets", fail)
         pipeline.after_completion()
         assert mock_production.status == "finished"
