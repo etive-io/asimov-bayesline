@@ -12,3 +12,7 @@
   accepted).
 - End-to-end CI workflow on HTCondor, using real GW150914 H1 strain
   (`tests/data/`, `tests/e2e/`).
+- End-to-end CI workflow on Slurm, against a real slurmctld/slurmd/slurmdbd; the
+  HTCondor and Slurm workflows share their checks (`tests/e2e/*.py`).
+- A memory unit asimov's Slurm scheduler rejects is now reported as a failed
+  submission, not an unhandled `ValueError`.

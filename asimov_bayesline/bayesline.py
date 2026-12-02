@@ -451,7 +451,7 @@ class BayesLine(Pipeline):
             try:
                 job = create_job_from_dict(submit_description)
                 cluster_id = self.scheduler.submit(job)
-            except (FileNotFoundError, RuntimeError) as error:
+            except (FileNotFoundError, RuntimeError, ValueError) as error:
                 raise PipelineException(
                     f"The bayesline job could not be submitted: {error}",
                     production=self.production.name,

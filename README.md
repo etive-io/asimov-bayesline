@@ -118,7 +118,6 @@ needs:
 
 ## Not yet done
 
-- An end-to-end job on Slurm (the HTCondor one is below).
 - XML-format PSDs (`convert_psd_ascii2xml`), which `asimov-bayeswave` also offers.
 - A direct comparison with BayesWave's `glitch_median_PSD_forLI_*.dat` on the
   same data, before mixing the two in one project. On real GW150914 H1 strain
@@ -127,10 +126,26 @@ needs:
 
 ## Testing
 
-`pytest` runs the unit tests, which mock the scheduler. The `End-to-end test`
-workflow (`.github/workflows/e2e.yml`) runs the real thing on an HTCondor pool
-(`htcondor/mini`): `asimov init`, apply an event and a production, `asimov manage
-build submit`, wait for real `bayesline` output, run `asimov monitor`, and check
-the production is `finished` with a physical PSD committed to the event
-repository and stored. It analyses 12 s of real GW150914 H1 strain from GWOSC,
-vendored as text in `tests/data/` so the test needs no network or data service.
+`pytest` runs the unit tests, which mock the scheduler.
+
+Two end-to-end workflows run the real thing, on each scheduler asimov supports:
+`asimov init`, apply an event and a production, `asimov manage build submit`, wait
+for real `bayesline` output, run `asimov monitor`, and check the production is
+`finished` with a physical PSD committed to the event repository and stored.
+
+| workflow | scheduler |
+| --- | --- |
+| `.github/workflows/e2e.yml` | HTCondor (`htcondor/mini`) |
+| `.github/workflows/e2e-slurm.yml` | Slurm: a real `slurmctld`, `slurmd` and `slurmdbd` with a MariaDB accounting database, in an `ubuntu:24.04` container (`.github/scripts/setup-slurm.sh`) |
+
+Both run the same checks (`tests/e2e/*.py`), on 12 s of real GW150914 H1 strain
+from GWOSC, vendored as text in `tests/data/` so the tests need no network or
+data service.
+
+`setup-slurm.sh` can also be run on any Debian/Ubuntu machine without systemd, to
+try the plugin against a local single-node Slurm. Accounting has to be real:
+with `accounting_storage/none`, Slurm 23.11 leaves every job pending as
+`InvalidAccount`.
+
+asimov's Slurm scheduler accepts only `MB` or `GB` memory units (`request memory:
+4096MB`); anything else is reported as a submission error.

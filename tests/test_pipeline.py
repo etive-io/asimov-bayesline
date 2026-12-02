@@ -373,7 +373,8 @@ class TestSubmit:
         assert mock_production.status == "wait"
 
     @pytest.mark.parametrize(
-        "error", [RuntimeError("no schedd"), FileNotFoundError("x")]
+        "error",
+        [RuntimeError("no schedd"), FileNotFoundError("x"), ValueError("memory unit")],
     )
     def test_scheduler_failure(
         self, pipeline, config_file, fake_executable, monkeypatch, error

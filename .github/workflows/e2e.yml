@@ -148,76 +148,25 @@ jobs:
         with:
           script: |
             cd e2e_project
-            python3 -c "
-            import numpy as np
-            data = np.loadtxt('working/FAKE_BAYESLINE_TEST_EVENT/generate-psd/H1/BWpsd.dat')
-            assert data.ndim == 2 and data.shape[1] == 2, data.shape
-            assert data.shape[0] > 1000, f'Suspiciously few PSD rows: {data.shape[0]}'
-            assert np.all(np.isfinite(data)), 'non-finite PSD values'
-            freq, psd = data[:, 0], data[:, 1]
-            # Below the 20 Hz minimum frequency bayesline writes a constant
-            # placeholder; above it the PSD must be a real, positive one.
-            band = (freq >= 20) & (freq <= 1000)
-            assert np.all(psd[band] > 0), 'non-positive PSD in band'
-            # Real LIGO strain: the PSD in the sensitive band is of order
-            # 1e-47 to 1e-45 /Hz. Anything outside 1e-50..1e-40 is a units
-            # or normalisation failure, not a noise-level difference.
-            in_band = np.median(psd[(freq >= 100) & (freq <= 300)])
-            assert 1e-50 < in_band < 1e-40, f'PSD at 100-300 Hz is {in_band:.3e}, not strain-like'
-            print(f'PSD is physical: {data.shape[0]} rows, median 100-300 Hz = {in_band:.3e}')
-            "
+            python3 "$GITHUB_WORKSPACE/tests/e2e/check_psd.py" working/FAKE_BAYESLINE_TEST_EVENT/generate-psd
 
-      # asimov's monitor sees the job leave the scheduler and calls
-      # detect_completion() and after_completion(). Retry for a while: the
-      # job can still be in the queue the moment the output appears. Python
-      # rather than a shell loop, because of the heredoc expansion above.
+      # The checks are in tests/e2e/*.py, shared with the Slurm workflow so
+      # both schedulers are held to the same assertions. They are Python
+      # scripts rather than inline shell because of the heredoc expansion
+      # described above.
       - name: Run asimov monitor until the production finishes
         uses: etive-io/actions/run-asimov-command@v1
         with:
           script: |
             cd e2e_project
-            python3 -c "
-            import subprocess, time
-            from asimov import current_ledger as ledger
-            def status():
-                event = ledger.get_event('FAKE_BAYESLINE_TEST_EVENT')[0]
-                return str(next(p for p in event.productions if p.name == 'generate-psd').status).lower()
-            for attempt in range(20):
-                subprocess.run(['asimov', 'monitor'], check=True)
-                print('attempt', attempt, 'status:', status())
-                if status() in ('finished', 'uploaded'):
-                    break
-                time.sleep(15)
-            else:
-                raise SystemExit('generate-psd never reached finished')
-            "
+            python3 "$GITHUB_WORKSPACE/tests/e2e/monitor_until_finished.py"
 
-      # Through asimov's API rather than reading .asimov/ledger.yml, so it
-      # works with either ledger engine (asimov 0.8 defaults to SQLite).
       - name: Confirm the production finished and handed on the final PSD
         uses: etive-io/actions/run-asimov-command@v1
         with:
           script: |
             cd e2e_project
-            python3 -c "
-            import os
-            from asimov import current_ledger as ledger
-            event = ledger.get_event('FAKE_BAYESLINE_TEST_EVENT')[0]
-            production = next(p for p in event.productions if p.name == 'generate-psd')
-            status = str(production.status).lower()
-            print('generate-psd status:', status)
-            assert status == 'finished', f'Unexpected status: {status}'
-            # The PSD later analyses use is the one committed to the event
-            # repository, not bayesline's raw output in the run directory.
-            psds = production.pipeline.collect_assets()['psds']
-            print('PSDs handed on:', psds)
-            assert set(psds) == {'H1'}, f'wrong detectors: {set(psds)}'
-            for ifo, path in psds.items():
-                assert os.path.exists(path), f'{ifo}: {path} does not exist'
-                assert path.endswith('analyses/psds/2048/H1-psd.dat'), f'{ifo}: not the repository PSD: {path}'
-            # Nothing derived is written into the ledger.
-            assert 'psds' not in production.meta, 'psds were written into the ledger'
-            "
+            python3 "$GITHUB_WORKSPACE/tests/e2e/check_finished.py"
 
       - name: Verify the PSD was stored
         uses: etive-io/actions/run-asimov-command@v1
