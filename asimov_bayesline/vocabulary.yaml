@@ -1,0 +1,30 @@
+# Ledger terms which only bayesline understands.
+#
+# Registered with asimov through the `asimov.vocabulary` entry point in
+# pyproject.toml, so `asimov vocabulary check --pipeline bayesline` knows
+# them.  Everything else bayesline reads uses its standard asimov name.
+terms:
+  bayesline:
+    description: Settings which only bayesline understands.
+    children:
+      source:
+        type: string
+        description: >-
+          Where bayesline fetches strain data from when `data: data files`
+          gives no file for a detector: `cluster` (LVK frames, the default)
+          or `open` (GWOSC).
+
+  # `chains` and `iterations` are also read from `likelihood:`, where
+  # BayesWave's ledgers have them, if `sampler:` does not set them.
+  sampler:
+    children:
+      chains:
+        type: integer
+        description: >-
+          The number of parallel-tempered RJMCMC chains (`--chains`).
+          bayesline's default is 8.
+      iterations:
+        type: integer
+        description: >-
+          The number of RJMCMC iterations per chain (`--rjmcmc-steps`).
+          If unset, bayesline scales it with the segment length.

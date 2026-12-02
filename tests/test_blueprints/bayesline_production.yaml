@@ -1,9 +1,0 @@
-# Example production for the BayesLine pipeline.  `likelihood`, `data` and
-# `scheduler` are read from the event as usual; only what differs is set here.
-kind: analysis
-name: generate-psd
-pipeline: bayesline
-comment: BayesLine PSD estimation
-status: ready
-sampler:
-  chains: 8

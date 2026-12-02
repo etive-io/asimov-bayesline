@@ -5,7 +5,7 @@
 
 BayesLine estimates the power spectral density of gravitational-wave strain
 data with a spline, Lorentzian lines and (optionally) Gaussian bumps, sampled by
-a parallel-tempered RJMCMC. This plugin runs it once per interferometer and
+a parallel-tempered RJMCMC. This plugin runs it for each interferometer and
 publishes the PSDs where other analyses expect them, as `asimov-bayeswave` does
 for BayesWave. It only produces PSDs: for signal/glitch reconstructions use
 `asimov-bayeswave`.
@@ -16,50 +16,106 @@ for BayesWave. It only produces PSDs: for signal/glitch reconstructions use
 pip install asimov-bayesline
 ```
 
-The `bayesline` executable (`pip install "bayesline[all]"`) must be on the
-`PATH` of the jobs, or `scheduler.executable`/the asimov `[pipelines]
-environment` must point at it.
+The `bayesline` executable (`pip install "bayesline[all]"`) must be in the
+environment the jobs run in: on the `PATH`, in `<[pipelines] environment>/bin`,
+or named by `executable:` in the analysis. The plugin does not depend on it.
 
 ## Usage
+
+The ledger `pipeline:` name is `bayesline`.
 
 ```yaml
 kind: analysis
 name: generate-psd
 pipeline: bayesline
 status: ready
-sampler:
-  chains: 8
-  iterations: 100000      # per chain; `--rjmcmc-steps`
-  kwargs:                 # any other bayesline option; empty value = switch
-    psd-range: ""
 ```
 
-The data and segment come from the event, as for other pipelines:
+See [`examples/bayesline-analysis.yaml`](examples/bayesline-analysis.yaml) for a
+fuller blueprint, which is checked in CI with
+`asimov vocabulary check --pipeline bayesline examples/*.yaml`.
 
-| ledger key | used for |
+### Standard ledger keys
+
+| key | used for |
 | --- | --- |
 | `event time` | trigger time |
-| `likelihood.segment length` (or `data.segment length`) | analysed duration |
-| `likelihood.segment start` | where the trigger sits in the segment (`--post-trigger`); absolute GPS or an offset from the trigger |
-| `likelihood.sample rate` | `--nyquist` (half of it) |
-| `likelihood.minimum frequency` | `--fmin`, per interferometer |
-| `likelihood.roll off time` | `--tukey-roll` |
-| `data.channels.<ifo>` | `--channel` |
-| `data.source` | `cluster` (default) or `open` (GWOSC) |
-| `data.strain files.<ifo>` | a two-column strain file, used instead of fetching; its midpoint is taken as the trigger, so it must extend beyond the segment |
-| `quality.supress.<ifo>` | bands to set to 1 in the final PSD |
-| `scheduler.*` | `request cpus`, `request memory`, `request disk`, `accounting group` |
+| `interferometers` | one `bayesline` run for each |
+| `likelihood: segment length` (or `data: segment length`) | analysed duration |
+| `likelihood: segment start` | where the trigger sits in the segment (`--post-trigger`): an absolute GPS time, or an offset from the trigger. The trigger must lie inside the segment |
+| `likelihood: sample rate` | `--nyquist` (half of it) |
+| `likelihood: minimum frequency` | `--fmin`. A per-detector dict: each detector's run uses its own value |
+| `likelihood: roll off time` | `--tukey-roll` (optional) |
+| `data: channels: <ifo>` | `--channel` (optional) |
+| `data: data files: <ifo>` | a two-column (time, strain) text file, used instead of fetching. Its midpoint is taken as the trigger, so it must extend beyond the segment on both sides |
+| `sampler: seed` | `--seed` |
+| `sampler: sampler kwargs` | any other `bayesline` option, e.g. `psd-range: true`; `true` or an empty value is a bare switch, `false` omits it |
+| `supress: <ifo>` | bands (`lower`/`upper`, Hz; one or a list) set to 1 in the final PSD. `quality: supress:` is still read, as in BayesWave ledgers |
+| `scheduler: request cpus / memory / disk`, `accounting group` | resources. Defaults: one CPU and 4 GB per interferometer |
 
-## Outputs
+`likelihood: segment length`, `segment start`, `sample rate`, `minimum frequency`,
+`event time` and `interferometers` have no defaults: `asimov manage build` stops
+with a clear error if one is missing.
 
-`<category>/psds/<sample rate>/<ifo>-psd.dat` in the event repository, a copy in
-the asimov store, and `meta["psds"]`. A run is complete once every
-interferometer has a finite two-column `BWpsd*.dat` *and* its
-`frequency_data*.dat` (which `bayesline` writes afterwards).
+### The `bayesline:` namespace, and `sampler:` terms this plugin registers
+
+Registered through the `asimov.vocabulary` entry point
+([`vocabulary.yaml`](asimov_bayesline/vocabulary.yaml)).
+
+| key | meaning |
+| --- | --- |
+| `bayesline: source` | where `bayesline` fetches strain from when no data file is given: `cluster` (LVK frames; its default) or `open` (GWOSC) |
+| `sampler: chains` | parallel-tempered chains (`--chains`; bayesline's default is 8) |
+| `sampler: iterations` | RJMCMC iterations per chain (`--rjmcmc-steps`) |
+
+For ledgers written for BayesWave, `likelihood: chains` and `likelihood:
+iterations` are accepted too; `sampler:` wins if both are set.
+
+`asimov vocabulary lint` reports `sampler.chains` and `sampler.iterations` as
+duplicates of the `likelihood` terms owned by BayesWave. That is deliberate: the
+proper fix is for asimov to promote them to shared `sampler` terms. CI treats
+that finding as non-blocking until it does.
+
+## How it runs
+
+`bayesline` handles one interferometer per invocation, and the detectors are
+independent, so there is no DAG. `asimov manage build` renders a config holding
+the command line for each detector (`[bayesline]` section); `manage submit`
+turns it into `run_bayesline.sh` and submits that as **one job** through asimov's
+scheduler (HTCondor or Slurm), which runs the detectors side by side and fails if
+any does. Output is in `<rundir>/<ifo>/`, with logs `bayesline_<ifo>.out/.err` in
+`<rundir>`.
+
+**No checkpointing.** `bayesline` has no checkpoint: if a job leaves the
+scheduler unfinished it is resubmitted (at most five times) and starts again from
+the beginning.
+
+A run is complete once every interferometer has a finite two-column `BWpsd*.dat`
+*and* its `frequency_data*.dat`, which `bayesline` writes afterwards, so a PSD
+that is still being written is never mistaken for a finished one.
+
+## Outputs, and using them
+
+When a run completes, the PSD for each interferometer is written (with any
+suppression applied) to `<category>/psds/<sample rate>/<ifo>-psd.dat` in the
+event repository, copied to the asimov store, and the production is marked
+`finished`. It is also returned by `collect_assets()["psds"]`.
+
+Post-processing and anything which uses the PSDs is a separate production with
+a `needs:` dependency, which finds them through `production.psds`:
+
+```yaml
+kind: analysis
+name: bilby-run
+pipeline: bilby
+needs:
+  - generate-psd
+```
 
 ## Not yet done
 
+- An end-to-end CI job against a real HTCondor pool (see the `asimov-plugin`
+  skill, §9); the unit tests mock the scheduler.
 - XML-format PSDs (`convert_psd_ascii2xml`), which `asimov-bayeswave` also offers.
-- An end-to-end test against real data (the unit tests use fake outputs).
 - Checking that `BWpsd.dat` has the same normalisation as BayesWave's
   `glitch_median_PSD_forLI_*.dat` before mixing the two in one project.

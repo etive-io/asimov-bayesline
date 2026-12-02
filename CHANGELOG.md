@@ -2,8 +2,11 @@
 
 ## Unreleased
 
-- Initial `bayesline` pipeline for asimov >= 0.8.2: one `bayesline` job per
-  interferometer, run through a DAG on asimov's scheduler (HTCondor or Slurm).
-- PSDs are committed to `<category>/psds/<sample rate>/<ifo>-psd.dat`, stored
-  in the asimov store, and recorded in `meta["psds"]`, so `needs:` dependents
-  consume them exactly as they do BayesWave's. `quality.supress` is honoured.
+- Initial `bayesline` pipeline for asimov >= 0.8.2. One job runs `bayesline` for
+  each interferometer side by side and fails if any does.
+- PSDs are committed to `<category>/psds/<sample rate>/<ifo>-psd.dat`, stored in
+  the asimov store and returned by `collect_assets()`, so `needs:` dependents
+  consume them as they do BayesWave's. `supress` is honoured.
+- Registers its ledger vocabulary: `bayesline: source`, `sampler: chains` and
+  `sampler: iterations` (BayesWave's `likelihood: chains/iterations` are also
+  accepted).

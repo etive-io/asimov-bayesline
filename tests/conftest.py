@@ -10,8 +10,6 @@ import pytest
 def mock_config(monkeypatch):
     """Mock the asimov config object."""
     values = {
-        ("general", "calibration_directory"): "analyses",
-        ("general", "rundir_default"): "/tmp/run",
         ("pipelines", "environment"): "/opt/conda",
         ("storage", "directory"): "/tmp/storage",
         ("condor", "user"): "test.user",
@@ -28,7 +26,7 @@ def mock_config(monkeypatch):
 
 @pytest.fixture
 def mock_production(tmp_path):
-    """A mock production with a two-detector, real-time-data configuration."""
+    """A mock production with a two-detector configuration."""
     production = MagicMock()
     production.name = "generate-psd"
     production.pipeline = "bayesline"
@@ -41,6 +39,7 @@ def mock_production(tmp_path):
     production.event.name = "GW150914"
     production.event.repository = MagicMock()
     production.event.repository.directory = str(tmp_path / "repo")
+    production.event.repository.find_prods.return_value = ["generate-psd.ini"]
 
     production.meta = {
         "event time": 1126259462.4,
@@ -57,7 +56,6 @@ def mock_production(tmp_path):
                 "L1": "L1:GDS-CALIB_STRAIN_CLEAN_AR",
             },
         },
-        "quality": {},
         "sampler": {"chains": 4},
         "scheduler": {"accounting group": "ligo.dev.o4.cbc.pe.bayeswave"},
     }
