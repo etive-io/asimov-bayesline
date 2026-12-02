@@ -37,17 +37,22 @@ MEMORY="$(awk '/MemTotal/ {printf "%d", $2/1024*0.8}' /proc/meminfo)"
 NODE_LINE="$(slurmd -C | head -n1 | sed -E "s/RealMemory=[0-9]+/RealMemory=${MEMORY}/")"
 DB_PASSWORD="slurm-ci-only"
 
-# Start a daemon, and fail with its log if it does not stay up. Slurm's
-# daemons fork, and report most start-up failures only in their own log.
+# Start a daemon, and fail with its log if it does not start or stay up.
+# Slurm's daemons report most start-up failures only in their own log, and
+# may exit non-zero before they fork -- so `set -e` must not get there first.
 start_daemon() {
   local name="$1"
-  $SUDO "/usr/sbin/${name}"
-  sleep 2
-  if ! pgrep -x "${name}" >/dev/null; then
-    echo "${name} exited straight after starting. Its log:" >&2
-    $SUDO tail -n 40 "/var/log/slurm/${name}.log" >&2 || true
-    exit 1
+  if $SUDO "/usr/sbin/${name}" && sleep 2 && pgrep -x "${name}" >/dev/null; then
+    return 0
   fi
+  echo "${name} did not start. Its log:" >&2
+  $SUDO tail -n 40 "/var/log/slurm/${name}.log" >&2 || true
+  echo "--- cgroups ---" >&2
+  stat -fc 'filesystem type of /sys/fs/cgroup: %T' /sys/fs/cgroup >&2 || true
+  cat /proc/self/cgroup >&2 || true
+  ls -la /sys/fs/cgroup >&2 || true
+  cat /sys/fs/cgroup/cgroup.controllers /sys/fs/cgroup/cgroup.subtree_control >&2 || true
+  exit 1
 }
 
 # --- munge: authentication between the Slurm daemons -----------------------
@@ -131,6 +136,13 @@ $SUDO tee /etc/slurm/cgroup.conf >/dev/null <<CONF
 CgroupPlugin=autodetect
 IgnoreSystemdOnFailure=yes
 CONF
+
+# With IgnoreSystemdOnFailure, slurmd makes its own scope under system.slice,
+# but does not create system.slice itself, and in a container's cgroup
+# namespace it is not there.
+if [ "$(stat -fc %T /sys/fs/cgroup)" = "cgroup2fs" ]; then
+  $SUDO mkdir -p /sys/fs/cgroup/system.slice
+fi
 
 # The daemons drop privileges to the slurm user themselves.
 start_daemon slurmdbd
