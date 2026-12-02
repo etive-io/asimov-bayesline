@@ -20,6 +20,9 @@ jobs:
     # slurmctld, slurmd and slurmdbd.
     container:
       image: ubuntu:24.04
+      # slurmd needs a writable /sys/fs/cgroup (see setup-slurm.sh), as the
+      # HTCondor job needs for its own daemons.
+      options: --privileged
     env:
       # asimov's Slurm scheduler lists jobs with `squeue --user $USER`, and a
       # container does not set it.

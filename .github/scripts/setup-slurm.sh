@@ -30,10 +30,25 @@ if ! command -v sbatch >/dev/null 2>&1 || ! command -v slurmdbd >/dev/null 2>&1 
 fi
 
 HOST="$(hostname -s)"
-CPUS="$(nproc)"
 # Leave headroom for the rest of the machine.
 MEMORY="$(awk '/MemTotal/ {printf "%d", $2/1024*0.8}' /proc/meminfo)"
+# The node's real hardware, as slurmd sees it: a wrong socket/core/thread
+# layout makes slurmd complain and can leave the node invalid.
+NODE_LINE="$(slurmd -C | head -n1 | sed -E "s/RealMemory=[0-9]+/RealMemory=${MEMORY}/")"
 DB_PASSWORD="slurm-ci-only"
+
+# Start a daemon, and fail with its log if it does not stay up. Slurm's
+# daemons fork, and report most start-up failures only in their own log.
+start_daemon() {
+  local name="$1"
+  $SUDO "/usr/sbin/${name}"
+  sleep 2
+  if ! pgrep -x "${name}" >/dev/null; then
+    echo "${name} exited straight after starting. Its log:" >&2
+    $SUDO tail -n 40 "/var/log/slurm/${name}.log" >&2 || true
+    exit 1
+  fi
+}
 
 # --- munge: authentication between the Slurm daemons -----------------------
 $SUDO install -d -o munge -g munge -m 0755 /run/munge /var/log/munge
@@ -103,18 +118,28 @@ SelectTypeParameters=CR_Core_Memory
 AccountingStorageType=accounting_storage/slurmdbd
 AccountingStorageHost=localhost
 JobAcctGatherType=jobacct_gather/linux
-NodeName=${HOST} CPUs=${CPUS} RealMemory=${MEMORY} State=UNKNOWN
+${NODE_LINE} State=UNKNOWN
 PartitionName=main Nodes=${HOST} Default=YES MaxTime=INFINITE State=UP
 CONF
 
+# On a cgroup v2 host (GitHub's runners) slurmd tries to put slurmstepd into a
+# systemd scope over D-Bus, and otherwise exits -- which is what happens where
+# there is no systemd, as in a container. Have it manage its cgroup directly
+# instead, which needs a writable /sys/fs/cgroup (a privileged container).
+# Processes are still tracked by `linuxproc`, and nothing is enforced.
+$SUDO tee /etc/slurm/cgroup.conf >/dev/null <<CONF
+CgroupPlugin=autodetect
+IgnoreSystemdOnFailure=yes
+CONF
+
 # The daemons drop privileges to the slurm user themselves.
-$SUDO /usr/sbin/slurmdbd
+start_daemon slurmdbd
 for _ in $(seq 1 30); do
   if $SUDO sacctmgr -n show cluster >/dev/null 2>&1; then break; fi
   sleep 1
 done
-$SUDO /usr/sbin/slurmctld
-$SUDO /usr/sbin/slurmd
+start_daemon slurmctld
+start_daemon slurmd
 
 # --- accounts: jobs are refused unless the user has one ----------------------
 for _ in $(seq 1 30); do
