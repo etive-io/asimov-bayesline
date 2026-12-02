@@ -845,6 +845,29 @@ class TestPSDs:
         h1 = np.loadtxt(pipeline.finalise_psds()["H1"])
         assert np.all(h1[:, 1] == 1.0)
 
+    def test_xml_psds(self, pipeline, mock_production, monkeypatch, tmp_path):
+        self._finish(mock_production)
+        converter = tmp_path / "convert_psd_ascii2xml"
+        converter.write_text('#!/bin/bash\ntouch "${@: -1}-psd.xml.gz"\n')
+        converter.chmod(0o755)
+        monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+        pipeline.convert_psds(pipeline.finalise_psds())
+        assets = pipeline.collect_assets()
+        assert sorted(assets["xml psds"]) == sorted(assets["psds"])
+        assert assets["xml psds"]["H1"].endswith("asimov-psds/H1-psd.xml.gz")
+
+        # A converter which fails is an error, and its old output goes.
+        converter.write_text("#!/bin/bash\necho broken >&2; exit 1\n")
+        with pytest.raises(PipelineException, match="broken"):
+            pipeline.convert_psds(pipeline.collect_assets()["psds"])
+        assert "xml psds" not in pipeline.collect_assets()
+
+    def test_no_xml_converter(self, pipeline, mock_production, monkeypatch):
+        self._finish(mock_production)
+        monkeypatch.setattr("shutil.which", lambda name: None)
+        pipeline.convert_psds(pipeline.finalise_psds())
+        assert "xml psds" not in pipeline.collect_assets()
+
     def test_collect_assets_ignores_raw_output(self, pipeline, mock_production):
         self._finish(mock_production)
         assert pipeline.collect_assets() == {"psds": {}}
