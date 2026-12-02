@@ -104,13 +104,21 @@ jobs:
           asimov apply -f "$GITHUB_WORKSPACE/tests/e2e/production.yaml" -e FAKE_BAYESLINE_TEST_EVENT
           asimov manage build submit
 
-      # The job is Slurm's, not HTCondor's: it must be in the queue (or
-      # already finished) under the name asimov gave it, and asimov must
-      # have recorded the ID Slurm assigned.
+      # The job is Slurm's, not HTCondor's: it must show up in Slurm's
+      # accounting under the name asimov gave it. A job still pending when
+      # this runs is not in accounting yet, so poll rather than look once.
       - name: Confirm the job went through Slurm
         run: |
-          sacct -X --noheader --format=JobID,JobName%40,State
-          sacct -X --noheader --format=JobName%60 | grep -q "BayesLine_FAKE_BAYESLINE_TEST_EVENT_generate-psd"
+          for _ in $(seq 1 60); do
+            if sacct -X --noheader --format=JobName%60 | grep -q "BayesLine_FAKE_BAYESLINE_TEST_EVENT_generate-psd"; then
+              sacct -X --noheader --format=JobID,JobName%60,State
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "::error::Slurm never recorded the job"
+          squeue; sacct -X --format=JobID,JobName%60,State,ExitCode
+          exit 1
 
       - name: Wait for real PSD output
         run: |
