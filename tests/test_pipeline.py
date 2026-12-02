@@ -2,9 +2,12 @@
 
 import copy
 import os
+import sys
 import shlex
 import stat
 from importlib.metadata import entry_points
+
+from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
@@ -12,6 +15,7 @@ from asimov.pipeline import PipelineException
 from liquid import Liquid
 
 from asimov_bayesline import BayesLine
+from asimov_bayesline.condor import issue_credentials
 from asimov_bayesline.bayesline import BAYESLINE_DEFAULT_CHAINS
 from tests.conftest import write_outputs
 
@@ -705,6 +709,30 @@ class TestContainer:
         assert description["getenv"] != "true"
         assert "GWDATAFIND_SERVER" in description["getenv"]
         assert "MY.SingularityImage" not in description
+
+
+class TestCredentials:
+    """The bindings submit doesn't get credentials, so the plugin asks."""
+
+    def test_requested_for_the_named_services(self, monkeypatch):
+        bindings = MagicMock()
+        bindings.Submit.return_value.issue_credentials.return_value = None
+        monkeypatch.setitem(sys.modules, "htcondor2", bindings)
+        issue_credentials({"executable": "x", "use_oauth_services": "scitokens"})
+        bindings.Submit.assert_called_once_with({"use_oauth_services": "scitokens"})
+
+    def test_not_requested_without_services(self, monkeypatch):
+        bindings = MagicMock()
+        monkeypatch.setitem(sys.modules, "htcondor2", bindings)
+        issue_credentials({"executable": "x"})
+        bindings.Submit.assert_not_called()
+
+    def test_needing_authorisation_is_an_error(self, monkeypatch):
+        bindings = MagicMock()
+        bindings.Submit.return_value.issue_credentials.return_value = "https://x/y"
+        monkeypatch.setitem(sys.modules, "htcondor2", bindings)
+        with pytest.raises(RuntimeError, match="https://x/y"):
+            issue_credentials({"use_oauth_services": "scitokens"})
 
 
 class TestResurrect:

@@ -102,3 +102,11 @@ def write_outputs(
         )
     if marker:
         open(os.path.join(directory, ".complete"), "w").close()
+
+
+@pytest.fixture(autouse=True)
+def no_real_credentials(monkeypatch):
+    """Submission tests must not ask a real access point for credentials."""
+    monkeypatch.setattr(
+        "asimov_bayesline.bayesline.issue_credentials", lambda description: None
+    )

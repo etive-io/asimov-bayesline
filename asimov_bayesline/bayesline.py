@@ -35,6 +35,7 @@ from .condor import (
     SHARED_FILESYSTEM_GETENV,
     container_submission,
     environment_string,
+    issue_credentials,
     relative_names,
 )
 
@@ -745,6 +746,7 @@ class BayesLine(Pipeline):
 
         with set_directory(rundir):
             try:
+                issue_credentials(submit_description)
                 job = create_job_from_dict(submit_description)
                 cluster_id = self.scheduler.submit(job)
             except (FileNotFoundError, RuntimeError, ValueError) as error:

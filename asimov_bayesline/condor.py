@@ -8,6 +8,7 @@ what the LVK's GWTC production jobs submit: the image is selected with
 inputs and outputs are transferred, and data access uses SciTokens.
 """
 
+import logging
 import os
 import posixpath
 
@@ -96,6 +97,40 @@ def container_submission(scheduler_meta, input_files, needs_token=False, environ
         description["environment"] = environment_string(variables)
 
     return description
+
+
+def issue_credentials(description):
+    """
+    Get the access point to issue the credentials named in
+    ``use_oauth_services``, as ``condor_submit`` does.  A submission through
+    the Python bindings, which asimov uses, doesn't, and its job is then held
+    with "Job credentials are not available".
+
+    Raises
+    ------
+    RuntimeError
+        If the credentials could not be issued, or need the user to
+        authorise them first.
+    """
+    if not description.get("use_oauth_services"):
+        return
+    try:
+        import htcondor2
+    except ImportError:
+        logging.getLogger(__name__).warning(
+            "htcondor2 is not available, so credentials were not requested; "
+            "the job is held if none are already stored."
+        )
+        return
+    wanted = {k: str(v) for k, v in description.items() if "oauth" in k.lower()}
+    try:
+        url = htcondor2.Submit(wanted).issue_credentials()
+    except Exception as error:
+        raise RuntimeError(
+            f"Could not get credentials for {wanted['use_oauth_services']}: {error}"
+        ) from error
+    if url:
+        raise RuntimeError(f"Authorise the credentials at {url}, then submit again.")
 
 
 def relative_names(paths):
