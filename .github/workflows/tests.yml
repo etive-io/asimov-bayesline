@@ -75,7 +75,13 @@ jobs:
       # Known: `sampler.chains` and `sampler.iterations` duplicate the
       # BayesWave-owned `likelihood.chains` and `likelihood.iterations`. They
       # are registered deliberately (see the README) until asimov core
-      # promotes them to shared `sampler` terms. Make this blocking again then.
-      continue-on-error: true
+      # promotes them to shared `sampler` terms. Those two findings are
+      # filtered out; anything else fails the build.
       run: |
-        asimov vocabulary lint
+        asimov vocabulary lint > lint.txt || true
+        cat lint.txt
+        if grep -v -e '^sampler\.chains: \[duplicate\]' \
+                   -e '^sampler\.iterations: \[duplicate\]' lint.txt | grep -q .; then
+          echo "Unexpected vocabulary lint findings (see above)."
+          exit 1
+        fi

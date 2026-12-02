@@ -51,10 +51,14 @@ docs = [
 test = [
     "pytest>=7.0.0",
     "pytest-cov",
+    "pyyaml",
+    "liquidpy",
 ]
 dev = [
     "pytest>=7.0.0",
     "pytest-cov",
+    "pyyaml",
+    "liquidpy",
     "black",
     "flake8",
     "isort",
