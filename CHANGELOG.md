@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `scheduler: container` runs the job in an apptainer image, with file transfer,
+  and `scheduler: osg` allows it onto the Open Science Grid.
+- Jobs no longer set `getenv = true` on HTCondor, which LIGO Data Grid pools
+  refuse.
 - Initial `bayesline` pipeline for asimov >= 0.8.2. One job runs `bayesline` for
   each interferometer side by side and fails if any does.
 - PSDs are committed to `<category>/psds/<sample rate>/<ifo>-psd.dat`, stored in

@@ -2,9 +2,12 @@
 
 import copy
 import os
+import sys
 import shlex
 import stat
 from importlib.metadata import entry_points
+
+from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
@@ -12,6 +15,7 @@ from asimov.pipeline import PipelineException
 from liquid import Liquid
 
 from asimov_bayesline import BayesLine
+from asimov_bayesline.condor import issue_credentials
 from asimov_bayesline.bayesline import BAYESLINE_DEFAULT_CHAINS
 from tests.conftest import write_outputs
 
@@ -586,6 +590,149 @@ class TestSubmit:
         monkeypatch.setattr(pipeline, "_scheduler", RecordingScheduler())
         pipeline.submit_dag()
         assert mock_production.meta == before
+
+
+class TestContainer:
+    """``scheduler: container``, on the local pool and on the OSG."""
+
+    IMAGE = "osdf:///igwn/cit/staging/someone/psd.sif"
+
+    @pytest.fixture
+    def submit(self, pipeline, mock_production, config_file, monkeypatch):
+        def go(**scheduler):
+            mock_production.meta["scheduler"].update(scheduler)
+            recorder = RecordingScheduler()
+            monkeypatch.setattr(pipeline, "_scheduler", recorder)
+            pipeline.submit_dag()
+            return recorder.jobs[0].to_htcondor()
+
+        return go
+
+    def test_image_is_transferred_and_selected(self, submit, mock_production):
+        description = submit(container=self.IMAGE)
+        assert description["MY.SingularityImage"] == '"./psd.sif"'
+        assert description["transfer_input_files"].split(",")[0] == self.IMAGE
+        assert description["requirements"] == "(HAS_SINGULARITY=?=True)"
+        assert description["should_transfer_files"] == "YES"
+        assert description["use_oauth_services"] == "scitokens"
+        assert description["initialdir"] == mock_production.rundir
+        assert "getenv" not in description
+        assert description["MY.DESIRED_Sites"] == '"nogrid"'
+
+    def test_outputs_come_back(self, submit):
+        outputs = submit(container=self.IMAGE)["transfer_output_files"].split(",")
+        assert {"H1", "L1", "bayesline_H1.out", "bayesline_L1.err"} <= set(outputs)
+
+    def test_cvmfs_image_is_not_transferred(self, submit, mock_production):
+        mock_production.meta["bayesline"] = {"source": "open"}
+        image = "/cvmfs/singularity.opensciencegrid.org/x/y:latest"
+        description = submit(container=image)
+        assert description["MY.SingularityImage"] == f'"{image}"'
+        assert "transfer_input_files" not in description
+        assert "use_oauth_services" not in description
+
+    def test_osg_with_desired_sites_and_environment(self, submit):
+        description = submit(
+            container=self.IMAGE,
+            osg=True,
+            **{
+                "desired sites": ["CIT", "NIKHEF"],
+                "environment variables": {"OMP_NUM_THREADS": 1},
+            },
+        )
+        assert description["MY.DESIRED_Sites"] == '"CIT,NIKHEF"'
+        assert "OMP_NUM_THREADS=1" in description["environment"]
+        assert (
+            "GWDATAFIND_SERVER=https://datafind.igwn.org" in description["environment"]
+        )
+
+    def test_osg_without_sites_is_unrestricted(self, submit):
+        assert "MY.DESIRED_Sites" not in submit(container=self.IMAGE, osg=True)
+
+    def test_osg_needs_a_container(self, pipeline, mock_production):
+        mock_production.meta["scheduler"]["osg"] = True
+        with pytest.raises(PipelineException, match="needs `scheduler: container`"):
+            pipeline.before_config()
+
+    def test_script_uses_nothing_from_the_submit_host(
+        self, pipeline, mock_production, config_file
+    ):
+        mock_production.meta["scheduler"]["container"] = self.IMAGE
+        text = open(pipeline.build_dag()).read()
+        assert mock_production.rundir not in text
+        assert "(cd H1 && bayesline " in text
+
+    def test_script_runs_in_a_bare_directory(
+        self, pipeline, mock_production, config_file, tmp_path
+    ):
+        import shutil
+        import subprocess
+
+        strain = tmp_path / "strain.txt"
+        strain.write_text("0 0\n1 0\n")
+        mock_production.meta["data"]["data files"] = {
+            "H1": str(strain),
+            "L1": str(strain),
+        }
+        with open(config_file, "w") as handle:
+            handle.write(render(pipeline, mock_production))
+        mock_production.meta["scheduler"]["container"] = self.IMAGE
+        script = pipeline.build_dag()
+
+        # What the execute node sees: the script and the transferred inputs.
+        scratch = tmp_path / "scratch"
+        scratch.mkdir()
+        shutil.copy(script, scratch)
+        shutil.copytree(
+            os.path.join(mock_production.rundir, "inputs"), scratch / "inputs"
+        )
+        bin_directory = tmp_path / "bin"
+        bin_directory.mkdir()
+        stand_in = bin_directory / "bayesline"
+        stand_in.write_text('#!/bin/bash\ntest -f "$2"\n')
+        stand_in.chmod(0o755)
+        environment = dict(os.environ, PATH=f"{bin_directory}:{os.environ['PATH']}")
+        subprocess.run(["./run_bayesline.sh"], cwd=scratch, env=environment, check=True)
+        for ifo in ("H1", "L1"):
+            assert (scratch / ifo / ".complete").exists()
+
+    def test_missing_data_file(self, pipeline, mock_production, config_file):
+        mock_production.meta["data"]["data files"] = {"H1": "/nowhere/H1.txt"}
+        with open(config_file, "w") as handle:
+            handle.write(render(pipeline, mock_production))
+        mock_production.meta["scheduler"]["container"] = self.IMAGE
+        with pytest.raises(PipelineException, match="/nowhere/H1.txt"):
+            pipeline.build_dag()
+
+    def test_without_a_container_no_blanket_getenv(self, fake_executable, submit):
+        description = submit()
+        assert description["getenv"] != "true"
+        assert "GWDATAFIND_SERVER" in description["getenv"]
+        assert "MY.SingularityImage" not in description
+
+
+class TestCredentials:
+    """The bindings submit doesn't get credentials, so the plugin asks."""
+
+    def test_requested_for_the_named_services(self, monkeypatch):
+        bindings = MagicMock()
+        bindings.Submit.return_value.issue_credentials.return_value = None
+        monkeypatch.setitem(sys.modules, "htcondor2", bindings)
+        issue_credentials({"executable": "x", "use_oauth_services": "scitokens"})
+        bindings.Submit.assert_called_once_with({"use_oauth_services": "scitokens"})
+
+    def test_not_requested_without_services(self, monkeypatch):
+        bindings = MagicMock()
+        monkeypatch.setitem(sys.modules, "htcondor2", bindings)
+        issue_credentials({"executable": "x"})
+        bindings.Submit.assert_not_called()
+
+    def test_needing_authorisation_is_an_error(self, monkeypatch):
+        bindings = MagicMock()
+        bindings.Submit.return_value.issue_credentials.return_value = "https://x/y"
+        monkeypatch.setitem(sys.modules, "htcondor2", bindings)
+        with pytest.raises(RuntimeError, match="https://x/y"):
+            issue_credentials({"use_oauth_services": "scitokens"})
 
 
 class TestResurrect:
