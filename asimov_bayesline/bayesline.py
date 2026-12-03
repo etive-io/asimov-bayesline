@@ -21,6 +21,7 @@ import re
 import shlex
 import shutil
 import stat
+import subprocess
 
 import numpy as np
 from asimov import config
@@ -920,6 +921,71 @@ class BayesLine(Pipeline):
         np.savetxt(output_file, np.column_stack([freq, psd]), fmt="%.17e")
         return output_file
 
+    def _xml_psd_path(self, ifo):
+        return os.path.join(self._final_psd_directory(), f"{ifo}-psd.xml.gz")
+
+    def convert_psds(self, psds):
+        """
+        Write XML copies of the final PSDs, which RIFT needs.
+
+        The converter, ``convert_psd_ascii2xml``, comes with RIFT, so this is
+        skipped if it isn't installed on the submit host.
+
+        Parameters
+        ----------
+        psds : dict
+            The final two-column PSD for each interferometer.
+
+        Raises
+        ------
+        PipelineException
+            If the converter is installed but a PSD could not be converted
+            or committed to the repository.
+        """
+        # XML left from an earlier set of PSDs must not outlive them.
+        for ifo in self._ifos:
+            if os.path.exists(self._xml_psd_path(ifo)):
+                os.remove(self._xml_psd_path(ifo))
+        converter = shutil.which("convert_psd_ascii2xml")
+        if not converter:
+            self.logger.warning(
+                "convert_psd_ascii2xml (from RIFT) is not installed, so no "
+                "XML PSDs were made; analyses which need them will have none."
+            )
+            return
+        for ifo, psd in psds.items():
+            command = [
+                converter,
+                "--fname-psd-ascii",
+                os.path.abspath(psd),
+                "--conventional-postfix",
+                "--ifo",
+                ifo,
+            ]
+            result = subprocess.run(
+                command,
+                cwd=self._final_psd_directory(),
+                capture_output=True,
+                text=True,
+            )
+            target = self._xml_psd_path(ifo)
+            if result.returncode != 0 or not os.path.exists(target):
+                raise PipelineException(
+                    f"The {ifo} PSD could not be converted to XML: "
+                    f"{result.stderr or result.stdout}",
+                    production=self.production.name,
+                )
+            self.production.event.repository.add_file(
+                target,
+                os.path.join(
+                    self.production.category,
+                    "psds",
+                    self._rate_label(),
+                    f"{ifo}-psd.xml.gz",
+                ),
+                commit_message=f"Added the XML PSD for {ifo}.",
+            )
+
     def finalise_psds(self):
         """
         Produce the PSDs later analyses should use.
@@ -995,15 +1061,21 @@ class BayesLine(Pipeline):
         -------
         dict
             ``{"psds": {ifo: path}}``, the final PSD in
-            ``<rundir>/asimov-psds/`` for each interferometer which has one.
+            ``<rundir>/asimov-psds/`` for each interferometer which has one,
+            and ``"xml psds"`` likewise if XML copies were made.
         """
-        psds = {}
+        psds, xml_psds = {}, {}
         if self.production.rundir:
             for ifo in self._ifos:
                 path = os.path.join(self._final_psd_directory(), f"{ifo}-psd.dat")
                 if os.path.exists(path):
                     psds[ifo] = os.path.abspath(path)
-        return {"psds": psds}
+                if os.path.exists(self._xml_psd_path(ifo)):
+                    xml_psds[ifo] = os.path.abspath(self._xml_psd_path(ifo))
+        assets = {"psds": psds}
+        if xml_psds:
+            assets["xml psds"] = xml_psds
+        return assets
 
     def store_assets(self):
         """Add the PSDs to the Asimov store, for use by other productions."""
@@ -1047,7 +1119,7 @@ class BayesLine(Pipeline):
         ``needs:`` dependency on this one; nothing is chained from here.
         """
         try:
-            self.finalise_psds()
+            self.convert_psds(self.finalise_psds())
         except Exception as e:
             self.logger.error("Failed to finalise (suppress and commit) the PSDs")
             self.logger.exception(e)

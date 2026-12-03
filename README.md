@@ -155,9 +155,14 @@ needs:
   - generate-psd
 ```
 
+## XML PSDs
+
+If `convert_psd_ascii2xml` (from RIFT) is installed on the submit host, XML
+copies of the final PSDs are made when the job completes, and returned as the
+`xml psds` asset which RIFT analyses use.
+
 ## Not yet done
 
-- XML-format PSDs (`convert_psd_ascii2xml`), which `asimov-bayeswave` also offers.
 - A direct comparison with BayesWave's `glitch_median_PSD_forLI_*.dat` on the
   same data, before mixing the two in one project. On real GW150914 H1 strain
   `BWpsd.dat` agrees with a Welch estimate to within about 10-40% where the

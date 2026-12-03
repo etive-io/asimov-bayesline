@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- XML copies of the final PSDs, for RIFT, if `convert_psd_ascii2xml` is installed.
 - `scheduler: container` runs the job in an apptainer image, with file transfer,
   and `scheduler: osg` allows it onto the Open Science Grid.
 - Jobs no longer set `getenv = true` on HTCondor, which LIGO Data Grid pools
